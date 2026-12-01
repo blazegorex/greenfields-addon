@@ -4,6 +4,15 @@ Add notes under **Unreleased** as you go; `tools/release.py` moves them under th
 
 ## Unreleased
 
+## 1.5.0 - 2026-12-01
+
+- New: Pugs, the guild's ratings for the pugs we group with. After ten minutes or more in a group with a pug, a card asks how they went: Kudos or Pleb, plus their role and up to three tags (Knows the fights, Brings consumes, Ninja looter, AFK mid-pull and the rest). Everyone's votes add up to a star rating: SuperPleb, Pleb, OK, Good or Great. SuperPleb is kept for the ones to avoid: it takes plebs from at least two of us and next to no kudos. Ignore the card and it waits for you.
+- Residents has a Pugs tab: every pug we've rated, with their stars, tags, who voted what and where they were last seen. Search by name or guild, filter by stars, role, class or 60s only, and sort how you like. Mouse over a rated pug out in the world to see their stars.
+- The Pug finder, for raid night: an officer, or whoever's leading or assisting the group, picks a bar (3, 3.5 or 4.5 stars and up) and whispers the ticked pugs, five a click, with a message you can change. The panel shows who it was delivered to, who's offline and who said yes, and Invite who said yes does the rest. The stars never go in the whisper, and anyone tagged Ninja looter is left unticked.
+- Nobody gets pestered: a "no" keeps them off the Pug finder for a week, a "stop" or an officer's Don't whisper for six months, and two officers whispering at once won't double up. Guildies can't be rated. `/gf pugs test` shows you the card, `/gf pugs find` opens the Pug finder, and Settings has switches for the card and the tooltip line.
+- Most Wanted: put someone up by hand. Got mates on Alliance who've got it coming? Hit Put someone up on the Most Wanted page (or `/gf wanted add Name`), use your target or type the name, pick their race, class and sex if you know them, and say what they're wanted for. It's one point on their head, and whoever drops them collects. Picked wrong, or changed your mind? Right-click the poster and take yours down.
+- Every page sits in its own light now. The colours of its banner fall down the window in soft pools: purple under the pawn shop on Loot Log, firelight on Buff Check, that sick green on Settings. Panels near the top catch it and the sidebar gets a bit too. The pixel art's cleaner as well (the banners, crest and Hall of Fame pictures were being stretched unevenly), and your nemesis on Most Wanted keeps their write-up inside the box.
+
 ## 1.4.1 - 2026-11-15
 
 - Wanted faces nearby are one small list now, not a road sign each: a pack of five used to fill the screen. The list sits under the first sign and drags anywhere by its red bar. Click a name to target them and put a raid mark on them: the skull for the first one about, then a cross, a square, a moon. Right-click for their poster. In a fight a click can't be set up for someone new, so they're clickable once it's over; until then the skull's your friend. `/gf wanted nearby` shows you one.

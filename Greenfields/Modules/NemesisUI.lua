@@ -7,7 +7,8 @@
      Data/WantedArt.lua (tools/wanted_art.py).
 
        /gf wanted            open the page
-       /gf wanted test       the poster you'd get for being done over (nothing's recorded)
+       /gf wanted add [name] put someone up by hand (your enemy target if you don't say who)
+       /gf wanted test      the poster you'd get for being done over (nothing's recorded)
        /gf wanted collect    the stamp you'd get for collecting (nothing's recorded)
        /gf wanted pack       the poster you'd get for being jumped by a pack (nothing's recorded)
        /gf wanted nearby     the little list of who's about (made-up names), to see it or move it
@@ -79,24 +80,51 @@ local function setMug(tex, p)
     end
 end
 
-local function rapLine(p)
-    local n = p.open and #p.open or 0
-    if p.status ~= "wanted" then
-        return ("Priors: %d."):format(p.priors or 0)
+--- "Put up by Bazza: being Alliance" (or "Put up by Bazza and 2 others"), for the open put-ups.
+local function putUpLine(p)
+    local ups = p.putUps or {}
+    if #ups == 0 then return nil end
+    local u = ups[1]
+    if #ups > 1 then
+        return ("Put up by %s and %d %s"):format(plainName(u.by), #ups - 1, #ups == 2 and "other" or "others")
     end
+    return "Put up by " .. plainName(u.by) .. (u.w and (": " .. u.w) or "")
+end
+
+--- How many of the open ones are bodies (not put up by hand).
+local function bodiesOf(p)
+    if p.bodies then return p.bodies end
+    local n = 0
+    for _, d in ipairs(p.open or {}) do if not d.m then n = n + 1 end end
+    return n
+end
+
+local function rapLine(p)
+    local n = bodiesOf(p)
+    if p.status ~= "wanted" then
+        return (p.priors or 0) > 0 and ("Priors: %d."):format(p.priors) or "No priors. Put up by hand."
+    end
+    local up = putUpLine(p)
+    if n == 0 then return N.Sentence(up or "Put up by hand") end
     local s = n == 1 and "Done over 1 of us." or ("Done over %d of us"):format(n)
-    if n > 1 then s = s .. (p.spread > 1 and (", %d different."):format(p.spread) or ".") end
+    if n > 1 then s = s .. ((p.spread or 0) > 1 and (", %d different."):format(p.spread) or ".") end
     if (p.dogs or 0) > 0 then
         s = s .. (p.dogs == 1 and " A dog act." or (" %d dog acts."):format(p.dogs))
     elseif (p.pack or 0) > 0 then
         s = s .. " Runs in a pack."
+    elseif up then
+        s = s .. " Put up by hand too."
     end
     return s
 end
 
 local function seenLine(p)
     local s = N:LastSeen(p)
-    if not s or not s.t then return "" end
+    if not s or not s.t then
+        -- nobody's seen them, but someone put them up: say when
+        local u = p.status == "wanted" and p.putUps and p.putUps[1]
+        return u and ("Put up " .. U.Ago(u.t)) or ""
+    end
     local where = s.z and (s.z .. ", ") or ""
     return "Last seen: " .. where .. U.Ago(s.t)
 end
@@ -263,23 +291,35 @@ local function posterTip(f)
         local list = {}
         local seenV = {}
         for _, d in ipairs(p.open or {}) do
-            if not seenV[d.v] then
-                seenV[d.v] = 0
-                list[#list + 1] = d.v
+            if not d.m then
+                if not seenV[d.v] then
+                    seenV[d.v] = 0
+                    list[#list + 1] = d.v
+                end
+                seenV[d.v] = seenV[d.v] + 1
             end
-            seenV[d.v] = seenV[d.v] + 1
         end
         local parts = {}
         for _, v in ipairs(list) do
             parts[#parts + 1] = nameOf(v) .. (seenV[v] > 1 and (" x" .. seenV[v]) or "")
         end
-        GameTooltip:AddLine("Done over: " .. table.concat(parts, ", "), 0.75, 0.82, 0.78, true)
+        if #parts > 0 then
+            GameTooltip:AddLine("Done over: " .. table.concat(parts, ", "), 0.75, 0.82, 0.78, true)
+        end
         if (p.pack or 0) > 0 then
             GameTooltip:AddLine(("%d of those with a pack, as one of the mates."):format(p.pack), 0.75, 0.82, 0.78, true)
         end
+        for i, u in ipairs(p.putUps or {}) do
+            if i > 4 then
+                GameTooltip:AddLine(("And %d more put-ups."):format(#p.putUps - 4), 0.75, 0.82, 0.78)
+                break
+            end
+            GameTooltip:AddLine(("Put up by %s%s (%s)"):format(nameOf(u.by), u.w and (": " .. u.w) or "", U.Ago(u.t)),
+                0.75, 0.82, 0.78, true)
+        end
     end
     GameTooltip:AddLine(" ")
-    GameTooltip:AddLine("1 point a body. +1 for every different guildie, +1 for a dog act (10 or more levels under). Drop them and it's yours.", 0.6, 0.62, 0.6, true)
+    GameTooltip:AddLine("1 point a body or a put-up. +1 for every different guildie, +1 for a dog act (10 or more levels under). Drop them and it's yours.", 0.6, 0.62, 0.6, true)
     GameTooltip:Show()
 end
 
@@ -300,14 +340,22 @@ local function posterMenu(f)
     if not p then return end
     local me = API.MyKey()
     local items = { { title = true, text = p.name } }
-    local mine = {}
+    local mine, putMine = {}, false
     for _, d in ipairs(p.open or {}) do
-        if d.v == me then mine[#mine + 1] = d.id end
+        if d.v == me then
+            if d.m then putMine = true else mine[#mine + 1] = d.id end
+        end
     end
     if #mine > 0 then
         items[#items + 1] = { text = "Wasn't them (take my report down)", icon = "close", func = function()
             for _, id in ipairs(mine) do N:Retract(id) end
         end }
+    end
+    if putMine then
+        -- in the first 15 minutes it's a wrong pick, fixed and put back; after that it's down for the day
+        local redo = N.CanRedo and N:CanRedo(p.name)
+        items[#items + 1] = { text = redo and "Take my poster down" or "Take my poster down (for the day)", icon = "close",
+            func = function() N:TakeDown(p.name) end }
     end
     if GF.Roster and GF.Roster.IsOfficer and GF.Roster:IsOfficer(me) then
         items[#items + 1] = { text = "Tear the poster down (officer)", icon = "trash", func = function()
@@ -348,7 +396,7 @@ local function buildCase(content)
     c.what:SetPoint("TOPRIGHT", c.name, "BOTTOMRIGHT", 0, -4)
     c.tiles = {}
     local tiles = {
-        { icon = "coin", label = "Bounty", tip = "1 point a body, +1 for every different guildie, +1 for a dog act (10 or more levels under). Drop them and it's yours." },
+        { icon = "coin", label = "Bounty", tip = "1 point a body or a put-up, +1 for every different guildie, +1 for a dog act (10 or more levels under). Drop them and it's yours." },
         { icon = "skull", label = "Bodies" },
         { icon = "roster", label = "Locals done" },
         { icon = "warning", label = "Dog acts", tip = "Kills on a guildie 10 or more levels under them." },
@@ -371,9 +419,14 @@ local function fillCase(c, p, top)
     c.name:SetText(p.name)
     c.what:SetText(N:Describe(p))
     local wanted = p.status == "wanted"
+    local ups = p.putUps or {}
     if wanted then
         c.tiles[1]:Set(N:PointsText(p.bounty), "Bounty", "wowGold")
-        c.tiles[2]:Set(#p.open, "Bodies on it")
+        if p.byHand then
+            c.tiles[2]:Set(#ups, "Put up by hand")
+        else
+            c.tiles[2]:Set(bodiesOf(p), "Bodies on it")
+        end
         c.tiles[3]:Set(p.spread, "Locals done")
         c.tiles[4]:Set(p.dogs, "Dog acts")
     else
@@ -396,8 +449,23 @@ local function fillCase(c, p, top)
         if i > 8 then parts[#parts + 1] = ("and %d more"):format(#list - 8) break end
         parts[#parts + 1] = nameOf(v) .. (count[v] > 1 and ("|cff8a8f8a x" .. count[v] .. "|r") or "")
     end
-    lines[#lines + 1] = "|cffc19c65Done over:|r " .. (#parts > 0 and table.concat(parts, ", ") or "nobody yet")
-    lines[#lines + 1] = ("|cffc19c65Priors:|r %d, all time."):format(p.priors or 0)
+    -- put up by hand with nothing on them yet: that's the headline, not "Done over: nobody"
+    if #parts > 0 or #ups == 0 then
+        lines[#lines + 1] = "|cffc19c65Done over:|r " .. (#parts > 0 and table.concat(parts, ", ") or "nobody yet")
+    end
+    for i, u in ipairs(wanted and ups or {}) do
+        if i > 3 then
+            lines[#lines + 1] = ("|cffc19c65Put up by|r %d more of us."):format(#ups - 3)
+            break
+        end
+        lines[#lines + 1] = ("|cffc19c65Put up by|r %s%s |cff8a8f8a(%s)|r"):format(nameOf(u.by), u.w and (": " .. u.w) or "", U.Ago(u.t))
+    end
+    if (p.priors or 0) > 0 then
+        lines[#lines + 1] = ("|cffc19c65Priors:|r %d, all time."):format(p.priors)
+    else
+        lines[#lines + 1] = wanted and "|cffc19c65Priors:|r none on record. They're up there because one of us said so."
+            or "|cffc19c65Priors:|r none on record. They went up by hand."
+    end
     if wanted and (p.pack or 0) > 0 then
         lines[#lines + 1] = ("|cffc19c65Runs in a pack:|r %d of those bodies %s a gang job, as one of the mates."):format(
             p.pack, p.pack == 1 and "was" or "were")
@@ -422,8 +490,15 @@ local function fillCase(c, p, top)
             h.revenge and " (revenge)" or "", helpers, U.Ago(h.t))
     end
     c.text:SetText(table.concat(lines, "\n"))
-    c.foot:SetText(wanted and "Right-click a poster if it wasn't them. Drop them and the points are yours; the rest of the street gets told."
-        or "Paid in full. If they do anyone again, the poster goes straight back up.")
+    local me, minePut = API.MyKey(), false
+    for _, u in ipairs(wanted and ups or {}) do if u.by == me then minePut = true end end
+    if wanted and p.byHand then
+        c.foot:SetText("Put up by hand. Drop them and the points are yours."
+            .. (minePut and " Right-click to take your own poster down." or ""))
+    else
+        c.foot:SetText(wanted and "Right-click a poster if it wasn't them. Drop them and the points are yours; the rest of the street gets told."
+            or "Paid in full. If they do anyone again, the poster goes straight back up.")
+    end
 end
 
 local function layoutCase(c, w, h)
@@ -462,16 +537,26 @@ local function buildNemesisCard(content)
     c.mugEdge:SetPoint("TOPLEFT", c.mug, "TOPLEFT", -1, 1)
     c.mugEdge:SetPoint("BOTTOMRIGHT", c.mug, "BOTTOMRIGHT", 1, -1)
     c.mugEdge:SetColorTexture(C.bronze[1], C.bronze[2], C.bronze[3], 0.6)
+    -- widths are set by Fit: a second anchor on the right would pin the text's middle to the
+    -- card's, and it slid down out of the bottom
     c.name = UI:Text(c.body, 14, "red", "ui")
     c.name:SetPoint("TOPLEFT", c.mug, "TOPRIGHT", 10, -2)
-    c.name:SetPoint("RIGHT", c.body, "RIGHT", 0, 0)
+    c.name:SetJustifyH("LEFT")
     c.text = UI:Para(c.body, 11, "dim")
     c.text:SetPoint("TOPLEFT", c.name, "BOTTOMLEFT", 0, -4)
-    c.text:SetPoint("RIGHT", c.body, "RIGHT", 0, 0)
     c.none = UI:Para(c.body, 12, "dim")
     c.none:SetPoint("TOPLEFT", 0, -4)
-    c.none:SetPoint("RIGHT", c.body, "RIGHT", 0, 0)
     c.none:SetText("Nobody's got your number yet. Keep your head down and your hood up.")
+    --- Fit(w) -> the height the card needs at that width
+    function c:Fit(w)
+        local tw = max(60, w - 24 - 62)
+        self.name:SetWidth(tw)
+        self.text:SetWidth(tw)
+        self.none:SetWidth(max(60, w - 24))
+        local need = self.has and ((self.name:GetStringHeight() or 16) + 4 + (self.text:GetStringHeight() or 26) + 2)
+            or ((self.none:GetStringHeight() or 30) + 4)
+        return max(104, 38 + 10 + floor(need + 0.5) + 6)
+    end
     c.hit = CreateFrame("Button", nil, c.body)
     c.hit:SetAllPoints(c.body)
     c.hit:SetScript("OnClick", function()
@@ -487,6 +572,7 @@ local function fillNemesisCard(c)
     local p, n = N:NemesisOf(API.MyKey())
     c.entry = p
     local has = p ~= nil and n > 0
+    c.has = has
     c.mug:SetShown(has)
     c.mugEdge:SetShown(has)
     c.name:SetShown(has)
@@ -636,6 +722,9 @@ local function build(pg)
     pg.snoozeBtn = header:AddAction(UI:Button(pg, "Snooze", { style = "ghost", icon = "clock",
         tooltip = "A break from Most Wanted: your deaths don't ask and wanted faces don't pop a sign. A kill on someone wanted still collects.",
         onClick = function(self) snoozeMenu(self) end }))
+    pg.putBtn = header:AddAction(UI:Button(pg, "Put someone up", { style = "secondary", icon = "pin",
+        tooltip = "Put an enemy player on the poles by hand: one point on their head, and whoever drops them collects.",
+        onClick = function() N:OpenPutUp() end }))
     local scroll, content = UI:Scroll(pg, { outside = true })
     scroll:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -14)
     scroll:SetPoint("BOTTOMRIGHT")
@@ -649,7 +738,7 @@ local function build(pg)
     pg.wallLabel = UI:SectionLabel(content, "ON THE POLES")
     pg.dealtLabel = UI:SectionLabel(content, "DEALT WITH")
     pg.posters, pg.dealtPosters = {}, {}
-    pg.empty = UI:Empty(content, "Nobody's done anyone over yet. When an Alliance player drops one of us, their mugshot goes up here with a price on their head, and whoever drops them collects.",
+    pg.empty = UI:Empty(content, "Nobody's done anyone over yet. When an Alliance player drops one of us, their mugshot goes up here with a price on their head, and whoever drops them collects. Got someone in mind already? Put someone up, top right.",
         "skull", { heading = "The poles are bare", action = "Show me a poster", actionIcon = "eye",
             onAction = function() N:TestPoster("death") end, width = 420 })
     -- hooked, not set: the empty state above has its own hook on this
@@ -746,8 +835,8 @@ function N:RenderPage()
     end
     fillNemesisCard(page.nem)
     fillHunters(page.hunters)
-    local nemH = 104
     local huntH = 38 + HUNTER_ROWS * 24 + 6
+    local nemH = page.nem:Fit(side > 0 and side or floor((w - GUTTER) / 2))
     if side > 0 then
         page.nem:SetSize(side, nemH)
         page.nem:ClearAllPoints()
@@ -759,13 +848,13 @@ function N:RenderPage()
     else
         y = y + (sel and (heroH + GUTTER) or 0)
         local half = floor((w - GUTTER) / 2)
-        page.nem:SetSize(half, huntH)
+        page.nem:SetSize(half, max(huntH, nemH))
         page.nem:ClearAllPoints()
         page.nem:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -y)
-        page.hunters:SetSize(w - half - GUTTER, huntH)
+        page.hunters:SetSize(w - half - GUTTER, max(huntH, nemH))
         page.hunters:ClearAllPoints()
         page.hunters:SetPoint("TOPLEFT", page.nem, "TOPRIGHT", GUTTER, 0)
-        y = y + huntH + GUTTER + 6
+        y = y + max(huntH, nemH) + GUTTER + 6
     end
     -- the wall: everyone else wanted, then the ones dealt with this week
     local othersWanted = #b.wanted - ((sel and sel.status == "wanted") and 1 or 0)
@@ -812,6 +901,357 @@ end)
 GF:On("GF_WANTED_SEEN", function()
     GF:Debounce("wanted-refresh", 2, function() UI:RefreshPage(PAGE) end)
 end)
+
+-------------------------------------------------------------------------------
+-- Put someone up: a little form for the mates on Alliance who've got it coming
+-------------------------------------------------------------------------------
+local PUT_W, PUT_MUG, PUT_GAP = 548, 120, 20
+local putWin
+
+local REFUSED = {
+    noname = "That's not a name. One word: the one over their head.",
+    guildie = "That's one of ours. Sort it out over a beer, not on the poles.",
+    self = "You can't put yourself up. Nice try, though.",
+    already = "Your poster's already up on them. One's plenty.",
+    daily = "You've put them up in the last day already. Give it till tomorrow.",
+    cap = "That's your lot: ten up at once, twenty a day. Take one down, or give it till tomorrow.",
+    notready = "Greenfields isn't ready yet. Give it a sec and try again.",
+    write = "Couldn't get it up on the poles. Try again in a moment.",
+}
+local NO_TARGET = {
+    none = "Target them first and their name and face come with it.",
+    notenemy = "Your target isn't an enemy player.",
+    hidden = "The game won't say who your target is right now. Type the name in.",
+}
+
+--- A chip: a word in a little tag, on or off.
+local function putChip(parent, key, text, onClick)
+    local b = CreateFrame("Button", nil, parent)
+    b:SetHeight(22)
+    b.key = key
+    b.bg = UI:Nine(b, "tag", "BACKGROUND")
+    b.label = UI:Text(b, 11, "dim", "head")
+    b.label:SetPoint("CENTER", 0, 0)
+    b.label:SetText(text)
+    b:SetWidth(floor((b.label:GetStringWidth() or 40) + 20))
+    function b:Paint()
+        local c = self.on and C.wowGold or C.bronze
+        self.bg:SetVertexColor(c[1], c[2], c[3], self.on and 0.75 or 0.28)
+        if self.on then
+            self.label:SetTextColor(1, 1, 1, 1)
+        else
+            UI:SetTextColor(self.label, self.hover and "text" or "dim")
+        end
+    end
+    b:SetScript("OnEnter", function(self) self.hover = true; self:Paint() end)
+    b:SetScript("OnLeave", function(self) self.hover = false; self:Paint() end)
+    b:SetScript("OnClick", function(self)
+        UI.Sound(856)
+        GF:Safe("wanted:chip", onClick, self.key)
+    end)
+    b:Paint()
+    return b
+end
+
+--- Lays the shown chips out left to right from (x, y) in `width`, wrapping -> the y under them.
+local function flowChips(chips, parent, x, y, width)
+    local cx, rowY = 0, y
+    for _, b in ipairs(chips) do
+        if b:IsShown() then
+            local w = b:GetWidth() or 40
+            if cx > 0 and cx + w > width then cx, rowY = 0, rowY + 26 end
+            b:ClearAllPoints()
+            b:SetPoint("TOPLEFT", parent, "TOPLEFT", x + cx, -rowY)
+            cx = cx + w + 6
+        end
+    end
+    return rowY + 22
+end
+
+local function putLabel(parent, text)
+    local l = UI:SectionLabel(parent, text)
+    return l
+end
+
+local function putRefresh(f)
+    local info = f.info
+    local typed = U.Trim(f.nameBox:GetText() or "")
+    local clean = N:CleanName(typed)
+    -- a name that isn't the target any more: the target's level and guild aren't theirs
+    if f.fromTarget and clean ~= f.fromTarget then
+        info.level, info.guild, f.fromTarget = nil, nil, nil
+    end
+    info.name = clean
+    -- the preview: mugshot, name, what they look like, what they'd be worth
+    setMug(f.mug, { name = clean or typed, race = info.race, class = info.class, sex = info.sex })
+    f.who:SetText(clean or (typed ~= "" and typed or "Who?"))
+    f.what:SetText(N:Describe(info))
+    local p = clean and N:Get(clean)
+    local blocked = clean and N.PutUpCheck and N:PutUpCheck(clean)
+    if blocked == "already" or blocked == "daily" then
+        -- don't promise points it won't take
+        f.worth:SetText(blocked == "already" and "Your poster's already up on them." or "You've put them up in the last day.")
+    elseif p and p.status == "wanted" then
+        local open = {}
+        for _, d in ipairs(p.open) do open[#open + 1] = d end
+        open[#open + 1] = { m = 1, v = API.MyKey() or "?", t = 0 }
+        f.worth:SetText(("Already wanted: %s. Yours makes it %s."):format(N:PointsText(p.bounty), N:PointsText((N.PointsFor(open)))))
+    else
+        f.worth:SetText("Worth " .. N:PointsText(1) .. " to whoever drops them.")
+    end
+    -- the chips
+    -- a race there's no face for (or none) shows as "Not sure"; its name still goes on the poster
+    local known = false
+    for _, r in ipairs(N:PutUpRaces()) do if r == info.race then known = true end end
+    local raceOn = known and info.race or "none"
+    for _, b in ipairs(f.raceChips) do b.on = b.key == raceOn; b:Paint() end
+    local allowed = {}
+    for _, c in ipairs(N:PutUpClasses(known and info.race or nil)) do allowed[c] = true end
+    if info.class and not allowed[info.class] then info.class = nil end
+    for _, b in ipairs(f.classChips) do
+        b:SetShown(b.key == "none" or allowed[b.key] == true)
+        b.on = b.key == (info.class or "none")
+        b:Paint()
+    end
+    for _, b in ipairs(f.sexChips) do b.on = b.key == info.sex; b:Paint() end
+    -- your target, or why not
+    local t, why = N:TargetInfo()
+    f.targetWhy = (not t) and (NO_TARGET[why] or NO_TARGET.none) or nil
+    f.targetBtn:SetActive(t ~= nil)
+    f.go:SetActive(clean ~= nil)
+    f:Layout()
+end
+
+local function putFromTarget(f, t)
+    local info = f.info
+    info.race, info.raceName, info.class, info.sex = t.race, t.raceName, t.class, t.sex
+    info.level, info.guild = t.level, t.guild
+    f.nameBox:SetText(t.name or "")
+    f.nameBox:RefreshPlaceholder()
+    f.fromTarget = N:CleanName(t.name)
+end
+
+local function putSubmit(f)
+    -- the name may have changed since the last refresh (it's debounced): drop a stale target's level
+    -- and guild before anything goes up
+    putRefresh(f)
+    local info = f.info
+    info.name = f.nameBox:GetText()
+    info.why = f.whyBox:GetText()
+    local ok, reason, entry = N:PutUp(info)
+    if not ok then
+        UI.Sound(857)
+        f.err:SetText(REFUSED[reason] or REFUSED.write)
+        f:Layout()
+        return
+    end
+    f:Hide()
+    local name = entry and entry.name or info.name
+    if page then page.sel = name end
+    UI:OpenMain(PAGE, name)
+    -- the new poster's the hero, at the top: a page left scrolled down would hide it
+    if page and page.scroll then page.scroll:SetVerticalScroll(0); page.scroll:UpdateBar() end
+    if page and page.hero and page.hero:IsShown() then UI:Shine(page.hero, 0.8) end
+end
+
+local function buildPutUp()
+    local f = UI:Window("GreenfieldsWantedPutUp", { width = PUT_W, height = 470, title = "Put someone up",
+        sub = "One point on their head. Whoever drops them collects.", icon = "skull" })
+    -- held by its top: it grows and shrinks with the class chips and the refusal line, and anchored by
+    -- the middle the row you just clicked would jump out from under the mouse
+    f:SetPoint("TOP", UIParent, "CENTER", 0, 275)
+    f.info = {}
+    local body = f.body
+
+    -- the preview, on the left
+    f.mugEdge = body:CreateTexture(nil, "ARTWORK", nil, 1)
+    f.mugEdge:SetSize(PUT_MUG + 4, PUT_MUG + 4)
+    f.mugEdge:SetPoint("TOPLEFT", 0, 0)
+    f.mugEdge:SetColorTexture(C.bronze[1], C.bronze[2], C.bronze[3], 0.7)
+    f.mug = body:CreateTexture(nil, "ARTWORK", nil, 2)
+    f.mug:SetPoint("TOPLEFT", f.mugEdge, "TOPLEFT", 2, -2)
+    f.mug:SetPoint("BOTTOMRIGHT", f.mugEdge, "BOTTOMRIGHT", -2, 2)
+    f.who = UI:Text(body, 15, "red", "title")
+    f.who:SetPoint("TOP", f.mugEdge, "BOTTOM", 0, -8)
+    f.who:SetWidth(PUT_MUG + 4)
+    f.who:SetJustifyH("CENTER")
+    f.who:SetWordWrap(false)
+    f.what = UI:Para(body, 11, "dim")
+    f.what:SetPoint("TOP", f.who, "BOTTOM", 0, -4)
+    f.what:SetWidth(PUT_MUG + 4)
+    f.what:SetJustifyH("CENTER")
+    f.worth = UI:Para(body, 11, "wowGold")
+    f.worth:SetPoint("TOP", f.what, "BOTTOM", 0, -8)
+    f.worth:SetWidth(PUT_MUG + 4)
+    f.worth:SetJustifyH("CENTER")
+
+    -- the form, on the right
+    f.nameLabel = putLabel(body, "Name")
+    -- keepFocus: a refusal leaves the cursor in the box, so Enter tries again and Esc shuts only this
+    f.nameBox = UI:Input(body, { height = 28, max = 40, placeholder = "The name over their head", keepFocus = true,
+        onEnter = function() putSubmit(f) end })
+    f.targetBtn = UI:Button(body, "Use my target", { style = "secondary", height = 28, icon = "eye",
+        tooltip = function()
+            if f.targetWhy then return { "Use my target", { f.targetWhy } } end
+            return "Fills in their name and face from who you've got targeted."
+        end,
+        onClick = function()
+            local t = N:TargetInfo()
+            if not t then return end
+            putFromTarget(f, t)
+            f.err:SetText("")
+            putRefresh(f)
+        end })
+    -- greyed out it still has to say why, and a disabled button gets no OnEnter without this
+    if f.targetBtn.SetMotionScriptsWhileDisabled then f.targetBtn:SetMotionScriptsWhileDisabled(true) end
+    f.raceLabel = putLabel(body, "Race")
+    f.raceChips = {}
+    local function pickRace(key)
+        if key == "none" then
+            f.info.race, f.info.raceName = nil, nil
+        else
+            f.info.race, f.info.raceName = key, N:RaceName(key)
+        end
+        putRefresh(f)
+    end
+    for _, r in ipairs(N:PutUpRaces()) do
+        f.raceChips[#f.raceChips + 1] = putChip(body, r, N:RaceName(r) or U.Capitalize(r), pickRace)
+    end
+    f.raceChips[#f.raceChips + 1] = putChip(body, "none", "Not sure", pickRace)
+    f.classLabel = putLabel(body, "Class")
+    f.classChips = {}
+    local function pickClass(key)
+        f.info.class = key ~= "none" and key or nil
+        putRefresh(f)
+    end
+    for _, c in ipairs(N:PutUpClasses(nil)) do
+        f.classChips[#f.classChips + 1] = putChip(body, c, API.ClassName(c) or U.Capitalize(c:lower()), pickClass)
+    end
+    f.classChips[#f.classChips + 1] = putChip(body, "none", "Not sure", pickClass)
+    f.sexLabel = putLabel(body, "Male or female")
+    f.sexChips = {}
+    local function pickSex(key)
+        -- click the one that's on to say you're not sure
+        f.info.sex = f.info.sex ~= key and key or nil
+        putRefresh(f)
+    end
+    f.sexChips[1] = putChip(body, 2, "Male", pickSex)
+    f.sexChips[2] = putChip(body, 3, "Female", pickSex)
+    for _, b in ipairs(f.sexChips) do UI.AttachTip(b, "Click it again if you're not sure.") end
+    f.whyLabel = putLabel(body, "Wanted for (if you like)")
+    f.whyBox = UI:Input(body, { height = 28, max = 60, placeholder = "Being Alliance", keepFocus = true,
+        onEnter = function() putSubmit(f) end })
+    f.err = UI:Para(body, 12, "red")
+
+    -- Esc in a box closes the whole thing, Tab goes between the two
+    for _, box in ipairs({ f.nameBox, f.whyBox }) do
+        box:SetScript("OnEscapePressed", function(self) self:ClearFocus(); f:Hide() end)
+    end
+    f.nameBox:SetScript("OnTabPressed", function() f.whyBox:SetFocus() end)
+    f.whyBox:SetScript("OnTabPressed", function() f.nameBox:SetFocus() end)
+    f.nameBox:HookScript("OnTextChanged", function(_, user)
+        if not user then return end
+        f.err:SetText("")
+        GF:Debounce("wanted-putup-name", 0.15, function() if f:IsShown() then putRefresh(f) end end)
+    end)
+    f.whyBox:HookScript("OnTextChanged", function(_, user) if user then f.err:SetText("") end end)
+
+    -- the footer
+    f.go = UI:Button(f, "Put them up", { style = "primary", height = 28, minWidth = 120, icon = "pin",
+        onClick = function() putSubmit(f) end })
+    f.go:SetPoint("BOTTOMRIGHT", -14, 12)
+    f.cancel = UI:Button(f, "Cancel", { style = "ghost", height = 28, onClick = function() f:Hide() end })
+    f.cancel:SetPoint("RIGHT", f.go, "LEFT", -8, 0)
+    f.footRule = UI:Hairline(f, "bronze", 0.35, "none")
+    f.footRule:SetPoint("BOTTOMLEFT", 12, 50)
+    f.footRule:SetPoint("BOTTOMRIGHT", -12, 50)
+
+    function f:Layout()
+        local bw = floor((self.body:GetWidth() or 0) + 0.5)
+        if bw < 200 then bw = PUT_W - 24 end
+        local x = PUT_MUG + 4 + PUT_GAP
+        local w = bw - x
+        local function row(frame, y, h)
+            frame:ClearAllPoints()
+            frame:SetPoint("TOPLEFT", self.body, "TOPLEFT", x, -y)
+            frame:SetPoint("TOPRIGHT", self.body, "TOPRIGHT", 0, -y)
+            return y + h
+        end
+        local y = row(self.nameLabel, 0, 20)
+        self.targetBtn:ClearAllPoints()
+        self.targetBtn:SetPoint("TOPRIGHT", self.body, "TOPRIGHT", 0, -y)
+        self.nameBox:ClearAllPoints()
+        self.nameBox:SetPoint("TOPLEFT", self.body, "TOPLEFT", x, -y)
+        self.nameBox:SetPoint("RIGHT", self.targetBtn, "LEFT", -8, 0)
+        y = y + 28 + 12
+        y = row(self.raceLabel, y, 20)
+        y = flowChips(self.raceChips, self.body, x, y, w) + 12
+        y = row(self.classLabel, y, 20)
+        y = flowChips(self.classChips, self.body, x, y, w) + 12
+        y = row(self.sexLabel, y, 20)
+        y = flowChips(self.sexChips, self.body, x, y, w) + 12
+        y = row(self.whyLabel, y, 20)
+        y = row(self.whyBox, y, 28) + 8
+        self.err:ClearAllPoints()
+        self.err:SetPoint("TOPLEFT", self.body, "TOPLEFT", x, -y)
+        self.err:SetWidth(w)
+        local errH = (self.err:GetText() or "") ~= "" and ((self.err:GetStringHeight() or 14) + 6) or 0
+        y = y + errH
+        local left = PUT_MUG + 4 + 8 + (self.who:GetStringHeight() or 16) + 4 + (self.what:GetStringHeight() or 14)
+            + 8 + (self.worth:GetStringHeight() or 14)
+        -- band, the gap under it, the form, then the footer
+        self:SetHeight(4 + 44 + 8 + max(y, left) + 12 + 50)
+    end
+
+    f:SetScript("OnShow", function(self) self:Layout() end)
+    -- gone, it lets go of the keyboard
+    f:SetScript("OnHide", function(self)
+        self.nameBox:ClearFocus()
+        self.whyBox:ClearFocus()
+    end)
+    return f
+end
+
+--- Opens the "Put someone up" form: `name` filled in if given, otherwise your target if it's an
+-- enemy player.
+function N:OpenPutUp(name)
+    if GF.gateShut then return end
+    putWin = putWin or buildPutUp()
+    local f = putWin
+    f.info, f.fromTarget = {}, nil
+    f.nameBox:SetText("")
+    f.whyBox:SetText("")
+    f.err:SetText("")
+    local t = N:TargetInfo()
+    name = type(name) == "string" and U.Trim(name) or ""
+    local clean = name ~= "" and (N:CleanName(name) or name) or nil
+    if t and (not clean or clean == N:CleanName(t.name)) then
+        putFromTarget(f, t)
+    elseif clean then
+        f.nameBox:SetText(clean)
+    end
+    f.nameBox:RefreshPlaceholder()
+    f.whyBox:RefreshPlaceholder()
+    f:Show()
+    f:Raise()
+    putRefresh(f)
+    -- a box always has the keyboard: Enter puts them up, Esc shuts just this (with nothing focused,
+    -- Esc goes to the game and closes every window, the Greenfields one too)
+    if (f.nameBox:GetText() or "") == "" then f.nameBox:SetFocus() else f.whyBox:SetFocus() end
+end
+
+function N:PutUpWindow() return putWin end   -- for the harness
+
+-- the "Use my target" button follows your target while the form's up
+-- (and the target's name coming back: hidden mid-fight, or not loaded yet)
+local function putTargetMoved()
+    if putWin and putWin:IsShown() then GF:Safe("wanted:putup-target", putRefresh, putWin) end
+end
+GF:RegisterEvent("PLAYER_TARGET_CHANGED", putTargetMoved, "NemesisPutUp")
+GF:RegisterEvent("PLAYER_REGEN_ENABLED", putTargetMoved, "NemesisPutUp")
+GF:RegisterEvent("UNIT_NAME_UPDATE", function(_, unit)
+    if API.CleanString(unit) == "target" then putTargetMoved() end
+end, "NemesisPutUp")
 
 -------------------------------------------------------------------------------
 -- The moments
@@ -1007,6 +1447,9 @@ local function hideLater(sec)
     GF:After(sec, check)
 end
 
+--- True while a poster's up, so other popups wait their turn (Modules/PugsUI.lua's rating card).
+function N:PopupShowing() return pop ~= nil and pop:IsShown() end
+
 local function answered(big, caption, sec)
     pop.ask = nil
     pop.yes:Hide()
@@ -1175,6 +1618,7 @@ end
 
 GF:RegisterSlash("wanted", function(args)
     local a = (args or ""):lower():match("^%s*(%S*)")
+    if a == "add" or a == "put" then return N:OpenPutUp((args or ""):match("^%s*%S+%s+(.-)%s*$")) end
     if a == "test" then return N:TestPoster("death") end
     if a == "collect" or a == "claim" then return N:TestPoster("collect") end
     if a == "pack" or a == "gang" then return N:TestPoster("pack") end
@@ -1189,4 +1633,4 @@ GF:RegisterSlash("wanted", function(args)
         return GF:Print("Most Wanted's back on.")
     end
     UI:OpenMain(PAGE)
-end, "Most Wanted (test, pack, collect, nearby: previews; snooze [minutes], wake)")
+end, "Most Wanted (add [name]: put someone up; test, pack, collect, nearby: previews; snooze [minutes], wake)")

@@ -10,7 +10,9 @@
        CFG.name            this client's character name
        CFG.realm           realm name ("Arugal")
        CFG.world           array of every character in the simulated world
-                           { name, realm, class, race, faction, level, guid, sex, client }
+                           { name, surname, realm, class, race, faction, level, guid, sex, client, guildName }
+                           (name is the first name; guildies' surname defaults to "Greenfield", the way
+                           the roster spells them; pugs added later by Game.AddPlayer)
        CFG.guild           { name, ranks = {...}, members = { {name, rankIndex, note,
                              officerNote, online, mobile, zone, ap}, ... } } or nil
        CFG.money, CFG.zone, CFG.professions (slot -> {skillLine, name, rank, max, icon}),
@@ -58,7 +60,10 @@ MOCK.Game = Game
 -------------------------------------------------------------------------------
 -- World / identity
 -------------------------------------------------------------------------------
-local W = { realm = CFG.realm or "Arugal", players = {}, byName = {} }
+-- W.byName: first name -> record (the guild's world: first names are keys, like the addon's).
+-- W.byFull: "First Surname" -> record, for everyone with a surname (guildies and pugs). A pug
+-- can share a guildie's first name, so they only ever go in byFull.
+local W = { realm = CFG.realm or "Arugal", players = {}, byName = {}, byFull = {} }
 MOCK.world = W
 for _, p in ipairs(CFG.world or {}) do
     p.realm = p.realm or W.realm
@@ -134,21 +139,73 @@ local function myGuildRank()
     return m and m.rankIndex or 3
 end
 
+-- Guildies go by "Name Greenfield" (GetGuildRosterInfo says so), unless their row has its own surname.
+for _, p in ipairs(W.players) do
+    local m = guildByName[p.name]
+    if m and p.surname == nil then p.surname = m.surname or "Greenfield" end
+    if p.surname then W.byFull[p.name .. " " .. p.surname] = p end
+end
+
+--- The roster row someone's record is, by full name. A record without a surname (a stranger, the
+-- old Randy-Yojamba) still goes by first name, as it always did.
+local function rosterRow(rec)
+    if not (guild and rec) then return nil end
+    for _, m in ipairs(guild.members or {}) do
+        if m.name == rec.name and (rec.surname == nil or (m.surname or "Greenfield") == rec.surname) then return m end
+    end
+    return nil
+end
+
 -------------------------------------------------------------------------------
 -- Group
 -------------------------------------------------------------------------------
--- state.group = { kind = "party"|"raid", category = 1, members = { {name, subgroup, rank, role,
---                 combatRole, isML, online, dead, zone}, ... }, byName = { name -> entry } }
+-- state.group = { kind = "party"|"raid", category = 1, members = { {name, surname, full, subgroup, rank,
+--                 role, combatRole, isML, online, dead, zone, far}, ... }, byName = { name -> entry },
+--                 me = my entry }
+-- A pug comes in by full name ("Randy McGee"): name is then the first name, full the whole of it.
+-- byName holds full names, plus a first-name alias (guildies first) when nobody else has it.
 local function groupEntry(name)
     local g = state.group
-    return g and g.byName[name] or nil
+    if not g then return nil end
+    if name == MYNAME then return g.me end
+    return g.byName[name]
 end
 
+local function isMe(e)
+    return e ~= nil and e.name == MYNAME and (e.surname == nil or e.surname == ME.surname)
+end
+
+--- Two records are one person: the same first name, and the same surname when both have one
+-- (namesakes with different surnames aren't; a record without a surname goes by first name).
+local function sameWho(a, b)
+    if a == nil or b == nil then return false end
+    if a == b then return true end
+    return a.name == b.name and (a.surname == nil or b.surname == nil or a.surname == b.surname)
+end
+
+local function nameHash(s)
+    local h = 5381
+    for i = 1, #s do h = (h * 33 + R.byte(s, i)) % 4294967296 end
+    return h
+end
+
+local synthRec = setmetatable({}, { __mode = "k" })   -- entry -> made-up record, so it's the same one each time
 local function memberRec(entry)
     if not entry then return nil end
-    return W.byName[entry.name] or { name = entry.name, realm = entry.realm or W.realm, class = entry.class or "WARRIOR",
-        race = entry.race or "Human", faction = ME.faction, level = entry.level or 60,
-        guid = entry.guid or ("Player-1-" .. format("%08X", #entry.name * 7919)), sex = 2 }
+    local rec
+    if entry.full then rec = W.byFull[entry.full] else rec = W.byName[entry.name] end
+    if rec then return rec end
+    rec = synthRec[entry]
+    if rec then return rec end
+    local guid = entry.guid
+    if not guid then
+        guid = "Player-1-" .. format("%08X", entry.full and nameHash(entry.full) or #entry.name * 7919)
+    end
+    rec = { name = entry.name, surname = entry.surname, realm = entry.realm or W.realm, class = entry.class or "WARRIOR",
+        race = entry.race or "Human", faction = ME.faction, level = entry.level or 60, guid = guid, sex = 2,
+        guildName = entry.guildName }
+    synthRec[entry] = rec
+    return rec
 end
 
 local function partyList()
@@ -156,9 +213,9 @@ local function partyList()
     local g = state.group
     local out = {}
     if not g then return out end
-    local mine = groupEntry(MYNAME)
+    local mine = g.me
     for _, e in ipairs(g.members) do
-        if e.name ~= MYNAME and (g.kind ~= "raid" or (mine and e.subgroup == mine.subgroup)) then out[#out + 1] = e end
+        if e ~= mine and (g.kind ~= "raid" or (mine and e.subgroup == mine.subgroup)) then out[#out + 1] = e end
     end
     return out
 end
@@ -172,14 +229,14 @@ local function resolve(unit)
     local n = match(u, "^party(%d)$")
     if n then
         local e = partyList()[tonumber(n)]
-        if e then return memberRec(e), e, e.name == MYNAME end
+        if e then return memberRec(e), e, e == g.me end
         return nil
     end
     n = match(u, "^raid(%d+)$")
     if n then
         if not (g and g.kind == "raid") then return nil end
         local e = g.members[tonumber(n)]
-        if e then return memberRec(e), e, e.name == MYNAME end
+        if e then return memberRec(e), e, e == g.me end
         return nil
     end
     -- strangers put on a token by Game.SetUnit (enemy players on nameplates, the mouse, the target)
@@ -195,8 +252,8 @@ local function resolve(unit)
     end
     if u == "target" then
         if not state.target then return nil end
-        local rec = W.byName[state.target]
-        return rec, groupEntry(state.target), state.target == MYNAME
+        local rec = W.byFull[state.target] or W.byName[state.target]
+        return rec, groupEntry(state.target), rec ~= nil and rec == ME
     end
     if u == "focus" or u == "mouseover" or u == "npc" or u == "pet" or u == "vehicle" or u == "none"
         or match(u, "^boss%d$") or match(u, "^arena%d$") or match(u, "^nameplate%d+$") or match(u, "target$")
@@ -364,6 +421,9 @@ G.UnitName = function(unit)
     local rec, _, self = resolve(unit)
     if not rec then return nil end
     local name = rec.name
+    -- Forever: the second return is the surname (FACTS 0.2.8). Only a record with none (a stranger
+    -- from another realm, like Randy-Yojamba) still answers with its realm, as the mock always did.
+    if rec.surname then return secretFor("names", self, name), secretFor("names", self, rec.surname) end
     if rec.realm and rec.realm ~= W.realm then
         return secretFor("names", self, name), secretFor("names", self, rec.realm)
     end
@@ -383,7 +443,7 @@ G.UnitFullName = function(unit)
     local rec, _, self = resolve(unit)
     if not rec then return nil end
     -- Forever: the second return is a surname (or nil), not a realm (FACTS 0.2.8)
-    return secretFor("names", self, rec.name), rec.surname
+    return secretFor("names", self, rec.name), secretFor("names", self, rec.surname)
 end
 G.UnitGUID = function(unit)
     unitCheck(unit, "UnitGUID")
@@ -501,7 +561,7 @@ G.UnitIsUnit = function(a, b)
     if type(b) ~= "string" then error("bad argument #2 to 'UnitIsUnit' (Usage: UnitIsUnit(unit, otherUnit))", 2) end
     local ra, _, sa = resolve(a)
     local rb, _, sb = resolve(b)
-    local r = ra ~= nil and rb ~= nil and ra.name == rb.name
+    local r = sameWho(ra, rb)
     if sa and sb then return r end
     return MaybeSecret("names", r)
 end
@@ -530,7 +590,7 @@ G.UnitInRaid = function(unit)
     if not (g and g.kind == "raid") then return nil end
     local rec = resolve(unit)
     if not rec then return nil end
-    for i, e in ipairs(g.members) do if e.name == rec.name then return i end end
+    for i, e in ipairs(g.members) do if sameWho(memberRec(e), rec) then return i end end
     return nil
 end
 G.UnitInParty = function(unit)
@@ -677,10 +737,18 @@ G.UnitGroupRolesAssigned = function(unit)
     local _, e = resolve(unit)
     return (e and e.combatRole) or "NONE"
 end
+--- far: a group member out of range (Game.SetMemberState(name, "far", true)) or a stranger whose
+-- record says far = true. The client can't see their guild then: GetGuildInfo says nil and
+-- UnitIsInMyGuild false, even for a guildie.
+local function tooFar(rec, e, self)
+    if self then return false end
+    return (e and e.far) or (rec and rec.far) or false
+end
 G.UnitIsInMyGuild = function(unit)
     unitCheck(unit, "UnitIsInMyGuild")
-    local rec = resolve(unit)
-    return rec ~= nil and guildByName[rec.name] ~= nil
+    local rec, e, self = resolve(unit)
+    if not rec or tooFar(rec, e, self) then return false end
+    return rosterRow(rec) ~= nil
 end
 G.GetPlayerInfoByGUID = function(guid)
     if type(guid) ~= "string" then argErr("GetPlayerInfoByGUID", 1, "string", guid) end
@@ -753,7 +821,7 @@ G.GetRaidRosterInfo = function(i)
     local cd = MOCK.CLASS_DATA[rec.class] or MOCK.CLASS_DATA.WARRIOR
     local name = rec.name
     if rec.realm and rec.realm ~= W.realm then name = name .. "-" .. rec.realm end
-    local isSelf = rec.name == MYNAME
+    local isSelf = e == g.me
     local dead = isSelf and (state.dead or state.ghost) or (e.dead or e.ghost) or false
     return MaybeSecret("roster", name), e.rank or 0, e.subgroup or 1, (isSelf and ME.level) or e.level or rec.level or 60,
         MaybeSecret("roster", cd.name), MaybeSecret("roster", cd.file), MaybeSecret("roster", e.zone or state.zone),
@@ -834,6 +902,21 @@ G.C_PartyInfo = {
         return not state.group or (e ~= nil and (e.rank or 0) >= 1)
     end,
     IsPartyFull = function() local g = state.group return g ~= nil and #g.members >= ((g.kind == "raid") and 40 or 5) end,
+    -- the forever-branch docs: SecretArguments = AllowedWhenUntainted, so addon code can't hand it a secret
+    IsGUIDInGroup = function(guid, category)
+        if isSecret(guid) then
+            MOCK.LogTaint("C_PartyInfo.IsGUIDInGroup(secret guid)", 2, "error")
+            error("bad argument #1 to 'IsGUIDInGroup' (secret value)", 2)
+        end
+        if type(guid) ~= "string" then argErr("IsGUIDInGroup", 1, "string", guid) end
+        if category ~= nil and not isNum(category) then argErr("IsGUIDInGroup", 2, "number", category) end
+        if not groupMatches(category) then return false end
+        for _, e in ipairs(state.group.members) do
+            local rec = memberRec(e)
+            if rec and rec.guid == guid then return true end
+        end
+        return false
+    end,
     GetLootMethod = function()
         if not state.group then return G.Enum.LootMethod.Freeforall end
         return state.group.lootMethod or G.Enum.LootMethod.Group, nil, nil
@@ -887,14 +970,15 @@ end
 -- Guild API
 -------------------------------------------------------------------------------
 G.IsInGuild = function() return MaybeSecret("guildname", guild ~= nil) end
+-- Reads the resolved record: a stranger or pug with a guildName answers with it; a guildie
+-- (matched on the roster by full name) with the guild. Someone too far away answers nothing.
 G.GetGuildInfo = function(unit)
     unitCheck(unit, "GetGuildInfo")
-    local stranger = state.units and resolve(unit)
-    if stranger and stranger.guildName then return MaybeSecret("guildname", stranger.guildName), "Member", 1, nil end
+    local rec, e, self = resolve(unit)
+    if not rec or tooFar(rec, e, self) then return nil end
+    if rec.guildName then return MaybeSecret("guildname", rec.guildName), "Member", 1, nil end
     if not guild or not state.guildLoaded or state.guildHeld then return nil end
-    local rec, _, self = resolve(unit)
-    if not rec then return nil end
-    local m = guildByName[rec.name]
+    local m = rosterRow(rec)
     if not m then return nil end
     return MaybeSecret("guildname", guild.name), guild.ranks[(m.rankIndex or 0) + 1] or "Member", m.rankIndex or 0, nil
 end
@@ -1727,6 +1811,26 @@ CC.SendChatMessage = function(msg, chatType, languageID, target)
         MOCK.Warn("chat", "automatic " .. ct .. " chat send (no hardware event; FACTS D.7 says click-only)", 2)
     end
     if ct == "WHISPER" and (target == nil or target == "") then error("SendChatMessage(): WHISPER needs a target", 2) end
+    local quiet = state.chatBlocked and type(state.chatBlocked[ct]) == "table" and state.chatBlocked[ct] or nil
+    if quiet then
+        -- Game.BlockChat(ct, { silent = true, perClick = n }): the first n sends of a click go out, the
+        -- rest vanish: no event, no INFORM, nothing in the requests. Logged as blocked = "silent".
+        local seq = MOCK.hw and (MOCK.hwSeq or 0) or -1
+        if quiet.seq ~= seq then quiet.seq, quiet.n = seq, 0 end
+        quiet.n = quiet.n + 1
+        if quiet.n > (quiet.perClick or 0) then
+            entry.blocked = "silent"
+            MOCK.chatLog[#MOCK.chatLog + 1] = entry
+            return
+        end
+    elseif state.chatBlocked and state.chatBlocked[ct] then
+        -- Game.BlockChat: the client refuses this chat type, the way it would an untrusted send.
+        -- Nothing goes out; ADDON_ACTION_BLOCKED turns up on the next tick, not inside the send.
+        entry.blocked = "blocked"
+        MOCK.chatLog[#MOCK.chatLog + 1] = entry
+        later(0, function() fire("ADDON_ACTION_BLOCKED", "Greenfields", "SendChatMessage()") end)
+        return
+    end
     if (ct == "GUILD" or ct == "OFFICER") and not guild then later(0, function() Game.SystemMessage(G.ERR_GUILD_PLAYER_NOT_IN_GUILD or "You are not in a guild.") end) return end
     if (ct == "PARTY" or ct == "RAID" or ct == "RAID_WARNING") and not state.group then
         later(0, function() Game.SystemMessage(G.ERR_NOT_IN_GROUP) end)
@@ -1791,6 +1895,183 @@ G.RaidNotice_AddMessage = function(frame, msg) MOCK.printLog[#MOCK.printLog + 1]
 G.RaidWarningFrame = nil
 
 -------------------------------------------------------------------------------
+-- NameUtil: the handful of Camelot's (Blizzard_FrameXMLUtil/Camelot/NameUtil.lua) that are one-liners.
+-- A secret part makes the whole name secret, the way ".." does on the real client.
+-------------------------------------------------------------------------------
+local function joinName(a, b)
+    local sep = G.Constants.CharacterNameSeparatorConsts.CHARACTERNAME_SURNAME_SEPARATOR
+    if isSecret(a) or isSecret(b) then return MOCK.Secret(MOCK.Unwrap(a) .. sep .. MOCK.Unwrap(b)) end
+    return a .. sep .. b
+end
+G.NameUtil = {
+    FormatUnitNameForDisplay = function(unit)
+        local name, surname = G.UnitName(unit)
+        if surname then return joinName(name, surname) end
+        return name
+    end,
+    GetUnmodifiedUnitFullName = function(unit)
+        local name, surname = G.UnitNameUnmodified(unit)
+        if surname then return joinName(name, surname) end
+        return name
+    end,
+    GetFullNameWithoutRealm = function(firstName, surname)
+        if (firstName and firstName ~= "") and (surname and surname ~= "") then return joinName(firstName, surname) end
+        return firstName
+    end,
+    SplitPlayerNameIntoParts = function(playerFullName)
+        return match(playerFullName, "^([^-]+)" .. G.Constants.CharacterNameSeparatorConsts.CHARACTERNAME_SURNAME_SEPARATOR .. "(.*)")
+    end,
+    IsPlayerMe = function(playerName, playerSurname)
+        local myName, mySurname = G.UnitNameUnmodified("player")
+        return playerName == myName and playerSurname == mySurname
+    end,
+}
+
+-------------------------------------------------------------------------------
+-- Blizzard's menus (Blizzard_Menu): only what an addon adding to the unit right-click menu touches.
+-- Menu.ModifyMenu(tag, cb) keeps cb per tag in MOCK.menuMods and hands back a handle with
+-- :Unregister(). Game.OpenUnitMenu builds a unit's menu the way UnitPopupManager:OpenMenu does and
+-- runs every cb for its tag; the fake descriptions record what they're asked to make (menu.entries),
+-- and Game.ClickMenu clicks a button as the user would. Nothing here is the real client's taint
+-- model: the launch card's in-game check covers that.
+-------------------------------------------------------------------------------
+local menuMods = {}
+MOCK.menuMods = menuMods
+local menuCalls = setmetatable({}, { __mode = "k" })   -- entry -> { fn, data, isEnabled, tooltip }
+local Desc = {}
+local DescMT = { __index = Desc }
+
+local function menuEntry(parent, e)
+    if not parent.entries then parent.entries = MOCK.Array({}) end
+    e.where = MOCK.addonWhere(2)
+    parent.entries[#parent.entries + 1] = e
+    menuCalls[e] = menuCalls[e] or {}
+    return setmetatable(e, DescMT)
+end
+function Desc:CreateDivider() return menuEntry(self, { kind = "divider" }) end
+function Desc:CreateSpacer() return menuEntry(self, { kind = "spacer" }) end
+function Desc:CreateTitle(text, color)
+    if text ~= nil and type(text) ~= "string" then argErr("CreateTitle", 1, "string", text) end
+    return menuEntry(self, { kind = "title", text = text })
+end
+function Desc:CreateButton(text, callback, data)
+    if type(text) ~= "string" then argErr("CreateButton", 1, "string", text) end
+    if callback ~= nil and type(callback) ~= "function" then argErr("CreateButton", 2, "function", callback) end
+    local e = menuEntry(self, { kind = "button", text = text, enabled = true })
+    menuCalls[e].fn, menuCalls[e].data = callback, data
+    return e
+end
+function Desc:SetEnabled(isEnabled)
+    local c = menuCalls[self] or {}
+    menuCalls[self] = c
+    if type(isEnabled) == "function" then
+        c.isEnabled = isEnabled
+        local ok, v = R.pcall(isEnabled, self)
+        self.enabled = ok and v and true or false
+    else
+        c.isEnabled = nil
+        self.enabled = isEnabled and true or false
+    end
+end
+function Desc:IsEnabled()
+    local c = menuCalls[self]
+    if c and c.isEnabled then
+        local ok, v = R.pcall(c.isEnabled, self)
+        return ok and v and true or false
+    end
+    return self.enabled ~= false
+end
+function Desc:SetTooltip(fn)
+    if type(fn) ~= "function" then argErr("SetTooltip", 1, "function", fn) end
+    menuCalls[self] = menuCalls[self] or {}
+    menuCalls[self].tooltip = fn
+    self.tooltip = true
+end
+function Desc:SetResponse(response) self.response = response end
+function Desc:AddInitializer(fn) self.initializers = (self.initializers or 0) + 1 end
+function Desc:SetData(data) menuCalls[self] = menuCalls[self] or {} menuCalls[self].data = data end
+function Desc:GetData() return menuCalls[self] and menuCalls[self].data end
+
+G.Menu = {
+    ModifyMenu = function(tag, callback)
+        if type(tag) ~= "string" then error("Menu.ModifyMenu: assertion failed! (tag must be a string)", 2) end
+        if type(callback) ~= "function" then argErr("ModifyMenu", 2, "function", callback) end
+        local list = menuMods[tag] or {}
+        menuMods[tag] = list
+        local reg = { fn = callback, where = MOCK.addonWhere(2) }
+        list[#list + 1] = reg
+        return { Unregister = function()
+            for i = #list, 1, -1 do if list[i] == reg then tremove(list, i) end end
+        end }
+    end,
+    GetOpenMenuTags = function() return MOCK.openMenu and { MOCK.openMenu.tag } or {} end,
+}
+
+--- Game.OpenUnitMenu(token[, opts]) -> menu: a right-click on the unit frame for `token`. opts.which
+-- picks the menu ("PARTY", "RAID_PLAYER", "RAID", "PLAYER", "SELF", "TARGET"); by default it's the
+-- one SecureTemplates picks for that token (player SELF, partyN PARTY, raidN RAID_PLAYER, another
+-- player PLAYER). contextData = { which, unit = token, name, surname } with name/surname from
+-- UnitNameUnmodified; opts.secret = true makes them secret. Every Menu.ModifyMenu callback for
+-- "MENU_UNIT_<which>" runs (protected, not a hardware event); what they add is menu.entries:
+-- { kind = "divider"|"title"|"button"|"spacer", text, enabled, where, entries (a submenu) }.
+function Game.OpenUnitMenu(token, opts)
+    opts = opts or {}
+    local rec, _, self = resolve(token)
+    local which = opts.which
+    if not which then
+        local u = lower(token)
+        if self then which = "SELF"
+        elseif match(u, "^party%d$") then which = "PARTY"
+        elseif match(u, "^raid%d+$") then which = "RAID_PLAYER"
+        elseif rec and not rec.npc then which = "PLAYER"
+        else which = "TARGET" end
+    end
+    local name, surname
+    if rec then name, surname = G.UnitNameUnmodified(token) end
+    if opts.secret then
+        if name ~= nil and not isSecret(name) then name = MOCK.Secret(name) end
+        if surname ~= nil and not isSecret(surname) then surname = MOCK.Secret(surname) end
+    end
+    local tag = "MENU_UNIT_" .. which
+    local menu = setmetatable({ tag = tag, entries = MOCK.Array({}),
+        contextData = { which = which, unit = token, name = name, surname = surname } }, DescMT)
+    MOCK.openMenu = menu
+    local list = {}
+    for i, reg in ipairs(menuMods[tag] or {}) do list[i] = reg end
+    for _, reg in ipairs(list) do
+        Protect("menu", "Menu.ModifyMenu " .. tag, reg.fn, rawget(_G, "UIParent"), menu, menu.contextData)
+    end
+    return menu
+end
+
+--- Game.ClickMenu(text[, menu]) -> true | false, why: clicks the first button (submenus too) whose
+-- text is `text` (or failing that contains it) in `menu` (default: the last one opened), as a
+-- hardware event, the way Blizzard's menu calls it: callback(data, inputData, menu). why is
+-- "no menu", "missing", "disabled" or "no callback". The menu closes on a click.
+function Game.ClickMenu(text, menu)
+    menu = menu or MOCK.openMenu
+    if not menu then return false, "no menu" end
+    local function look(list, exact)
+        for _, e in ipairs(list or {}) do
+            if e.kind == "button" and type(e.text) == "string" and not isSecret(e.text) then
+                if (exact and e.text == text) or (not exact and find(e.text, text, 1, true)) then return e end
+            end
+            local sub = look(e.entries, exact)
+            if sub then return sub end
+        end
+        return nil
+    end
+    local e = look(menu.entries, true) or look(menu.entries, false)
+    if not e then return false, "missing" end
+    if not e:IsEnabled() then return false, "disabled" end
+    local c = menuCalls[e] or {}
+    if not c.fn then return false, "no callback" end
+    if MOCK.openMenu == menu then MOCK.openMenu = nil end
+    MOCK.HardwareCall("menu click: " .. tostring(text), c.fn, c.data, { context = 1, buttonName = "LeftButton" }, menu)
+    return true
+end
+
+-------------------------------------------------------------------------------
 -- Root frames the game layer adds (chat edit box behaviour, trade skill frame)
 -------------------------------------------------------------------------------
 function Game.CreateClientFrames()
@@ -1829,16 +2110,37 @@ function MOCK.FireEvent(event, ...)
     return n
 end
 fire = function(event, ...) return MOCK.FireEvent(event, ...) end
+-- ADDON_RESTRICTION_STATE_CHANGED(type, state), the way the forever-branch docs sequence it: fired
+-- (Activating) just before a restriction starts, and (Inactive) just after it ends. Combat,
+-- Encounter and Chat follow the mock's own state; nothing else does yet.
+local function restrictionChanged(kind, on)
+    local E, St = G.Enum.AddOnRestrictionType, G.Enum.AddOnRestrictionState
+    fire("ADDON_RESTRICTION_STATE_CHANGED", E[kind], on and St.Activating or St.Inactive)
+end
 -- PLAYER_REGEN_DISABLED fires before lockdown starts; PLAYER_REGEN_ENABLED after it ends.
-POST.PLAYER_REGEN_DISABLED = function() state.combat = true end
-PRE.PLAYER_REGEN_ENABLED = function() state.combat = false end
+POST.PLAYER_REGEN_DISABLED = function()
+    if not state.combat then restrictionChanged("Combat", true) end
+    state.combat = true
+end
+PRE.PLAYER_REGEN_ENABLED = function()
+    local was = state.combat
+    state.combat = false
+    if was then restrictionChanged("Combat", false) end
+end
 PRE.ENCOUNTER_START = function(id, name, diff, size)
+    if not state.encounter then restrictionChanged("Encounter", true) end
     state.encounter = { id = MOCK.Unwrap(id), name = MOCK.Unwrap(name), started = MOCK.uptime }
-    if state.instance then state.chatLockdown = true end
+    if state.instance then
+        if not state.chatLockdown then restrictionChanged("Chat", true) end
+        state.chatLockdown = true
+    end
 end
 POST.ENCOUNTER_END = function()
+    local had, was = state.encounter ~= nil, state.chatLockdown
     state.encounter = nil
     state.chatLockdown = state.forceChatLockdown
+    if had then restrictionChanged("Encounter", false) end
+    if was and not state.chatLockdown then restrictionChanged("Chat", false) end
 end
 PRE.PLAYER_DEAD = function() state.dead = true end
 PRE.PLAYER_ALIVE = function() if state.dead then state.dead = false; state.ghost = true end end
@@ -1934,7 +2236,10 @@ function Game.SetMemberField(name, field, value)
     if m then m[field] = value end
 end
 
---- spec = { kind, category, lootMethod, members = { {name, subgroup, rank, role, combatRole, isML, online, dead, zone, level} } }
+--- spec = { kind, category, lootMethod, members = { {name, subgroup, rank, role, combatRole, isML, online, dead, zone, level,
+--          far} } }. A member's name can be a full "First Surname" (a pug from run.py's Sim.add_pug): it's
+-- split into name + surname, found in W.byFull, and can carry class/race/guid/guildName for anyone the
+-- world doesn't know. far = out of range (GetGuildInfo nil, UnitIsInMyGuild false).
 function Game.SetGroup(spec)
     if spec == nil then
         local was = state.group ~= nil
@@ -1948,23 +2253,34 @@ function Game.SetGroup(spec)
     for i, m in ipairs(spec.members or {}) do
         local e = {}
         for k, v in pairs(m) do e[k] = v end
+        local first, surname = match(e.name or "", "^(%S+) (.+)$")
+        if first then
+            e.full, e.name = e.name, first
+            e.surname = e.surname or surname
+        elseif e.surname then
+            e.full = e.name .. " " .. e.surname
+        end
         e.subgroup = e.subgroup or 1
         e.rank = e.rank or 0
         g.members[i] = e
-        g.byName[e.name] = e
+        if e.full then g.byName[e.full] = e end
+        if isMe(e) and not g.me then g.me = e end
     end
-    if not g.byName[MYNAME] then
+    -- first-name aliases: whoever has no surname given first (guildies), then anyone whose is still free
+    for _, e in ipairs(g.members) do if not e.full and not g.byName[e.name] then g.byName[e.name] = e end end
+    for _, e in ipairs(g.members) do if not g.byName[e.name] then g.byName[e.name] = e end end
+    if not g.me then
         -- not in this group (e.g. a client outside the raid)
         if wasIn then state.group = nil; fire("GROUP_LEFT", 1, ""); fire("GROUP_ROSTER_UPDATE") end
         return
     end
     local oldLeader
-    if state.group then for _, e in ipairs(state.group.members) do if e.rank == 2 then oldLeader = e.name end end end
+    if state.group then for _, e in ipairs(state.group.members) do if e.rank == 2 then oldLeader = e.full or e.name end end end
     state.group = g
     if not wasIn then fire("GROUP_JOINED", g.category, "Party-1-" .. format("%08X", 4242)) end
     fire("GROUP_ROSTER_UPDATE")
     local newLeader
-    for _, e in ipairs(g.members) do if e.rank == 2 then newLeader = e.name end end
+    for _, e in ipairs(g.members) do if e.rank == 2 then newLeader = e.full or e.name end end
     if newLeader ~= oldLeader then fire("PARTY_LEADER_CHANGED") end
 end
 
@@ -1992,8 +2308,12 @@ function Game.SetCombat(on)
     elseif not on and state.combat then fire("PLAYER_REGEN_ENABLED") end
 end
 function Game.SetChatLockdown(on)
+    local was = state.chatLockdown
     state.forceChatLockdown = on and true or false
-    state.chatLockdown = state.forceChatLockdown or (state.encounter ~= nil and state.instance ~= nil)
+    local now = state.forceChatLockdown or (state.encounter ~= nil and state.instance ~= nil)
+    if now and not was then restrictionChanged("Chat", true) end
+    state.chatLockdown = now
+    if was and not now then restrictionChanged("Chat", false) end
 end
 
 function Game.SetMoney(copper)
@@ -2090,9 +2410,9 @@ function Game.SetAuras(name, auras)
         local g = state.group
         if g then
             if g.kind == "raid" then
-                for i, e in ipairs(g.members) do if e.name == name then fire("UNIT_AURA", "raid" .. i, { isFullUpdate = true }) end end
+                for i, e in ipairs(g.members) do if (e.full or e.name) == name then fire("UNIT_AURA", "raid" .. i, { isFullUpdate = true }) end end
             end
-            for i, e in ipairs(partyList()) do if e.name == name then fire("UNIT_AURA", "party" .. i, { isFullUpdate = true }) end end
+            for i, e in ipairs(partyList()) do if (e.full or e.name) == name then fire("UNIT_AURA", "party" .. i, { isFullUpdate = true }) end end
         end
     end
 end
@@ -2204,9 +2524,12 @@ function Game.Die() fire("PLAYER_DEAD") end
 -- class = "ROGUE", faction = "Alliance", level = 60, sex = 2, guid = "Player-1-0ABC", guildName = "...",
 -- targets = "Spencer" }) (rec.npc = true makes it a mob). nil takes them off it. Fires what the
 -- client would: a nameplate appearing, the mouse landing on them, a new target.
+-- rec can also be a name the world knows ("Randy McGee" or a guildie's first name): their own record
+-- goes on the token. rec.far = true: too far to read their guild (GetGuildInfo nil, UnitIsInMyGuild false).
 function Game.SetUnit(token, rec)
     state.units = state.units or {}
     token = lower(token)
+    if type(rec) == "string" then rec = W.byFull[rec] or W.byName[rec] end
     state.units[token] = rec
     if not rec then
         if match(token, "^nameplate%d+$") then fire("NAME_PLATE_UNIT_REMOVED", token) end
@@ -2232,23 +2555,65 @@ end
 function Game.Release() fire("PLAYER_ALIVE") end
 function Game.Resurrect() fire("PLAYER_UNGHOST") fire("PLAYER_ALIVE") end
 
+--- name: a first name, or a full "First Surname" for a pug. Game.SetMemberState(name, "far", true)
+-- puts a group member out of range (GetGuildInfo nil, UnitIsInMyGuild false).
 function Game.SetMemberState(name, field, value)
     local e = groupEntry(name)
     if e then e[field] = value end
 end
 
---- delivers a chat event the way the client builds it (17 args)
+--- Game.AddPlayer(rec): someone new in the world after the client was built (run.py's Sim.add_pug):
+-- { name (first), surname, realm, class, race, faction, level, guid, sex, guildName }. Goes in W.players
+-- and, with a surname, W.byFull; never W.byName, so a pug can't take a guildie's first name.
+function Game.AddPlayer(rec)
+    rec.realm = rec.realm or W.realm
+    rec.faction = rec.faction or ME.faction
+    rec.sex = rec.sex or 2
+    W.players[#W.players + 1] = rec
+    if rec.surname then W.byFull[rec.name .. " " .. rec.surname] = rec end
+    return rec
+end
+
+--- Game.BlockChat(chatType, on): from now on the client refuses SendChatMessage on that chat type
+-- ("WHISPER", ...): the line is logged as blocked, nothing goes out, and ADDON_ACTION_BLOCKED
+-- ("Greenfields", "SendChatMessage()") fires on the next tick. on = false lets it through again.
+-- on = { silent = true, perClick = n } is the quiet failure instead: the first n sends of each click
+-- (each hardware event, MOCK.hwSeq) go through as normal, the rest are dropped with no event at all,
+-- no ADDON_ACTION_BLOCKED, no CHAT_MSG_WHISPER_INFORM (chatLog has them as blocked = "silent").
+-- perClick defaults to 0: every send vanishes.
+function Game.BlockChat(chatType, on)
+    state.chatBlocked = state.chatBlocked or {}
+    if type(on) == "table" and on.silent then
+        state.chatBlocked[upper(chatType)] = { perClick = tonumber(on.perClick) or 0 }
+    else
+        state.chatBlocked[upper(chatType)] = on and true or nil
+    end
+end
+
+--- delivers a chat event the way the client builds it (17 args). The sender becomes "Name-Realm" and
+-- arg 12 the sender's GUID when the world knows them (a "First Surname" sender is looked up in
+-- W.byFull and keeps its surname). opts.rawSender = true hands the sender over untouched ("Randy",
+-- "Randy McGee", "Randy-Arugal": nobody knows yet which shape Forever uses) with no GUID lookup;
+-- opts.guid sets arg 12 either way, opts.noGuid leaves it nil.
 local lineID = 0
 function Game.DeliverChat(event, text, sender, opts)
     opts = opts or {}
     lineID = lineID + 1
     local senderFull = ""
     local guid = nil
-    if sender and sender ~= "" then
-        local rec = W.byName[stripRealm(sender)]
-        senderFull = find(sender, "-", 1, true) and sender or (rec and fullName(rec) or (sender .. "-" .. W.realm))
+    if opts.rawSender then
+        senderFull = sender or ""
+    elseif sender and sender ~= "" then
+        local bare = stripRealm(sender)
+        local full = W.byFull[bare]
+        local rec = full or W.byName[bare]
+        if find(sender, "-", 1, true) then senderFull = sender
+        elseif full then senderFull = sender .. "-" .. W.realm
+        else senderFull = rec and fullName(rec) or (sender .. "-" .. W.realm) end
         guid = rec and rec.guid or nil
     end
+    if opts.guid ~= nil then guid = opts.guid end
+    if opts.noGuid then guid = nil end
     -- chat message filters (ChatFrameUtil.AddMessageEventFilter) run for the chat frame only
     for _, fn in ipairs(MOCK.chatFilters[event] or {}) do
         Protect("chatfilter", "chat filter " .. event, fn, rawget(_G, "DEFAULT_CHAT_FRAME"), event, text, senderFull)
@@ -2277,7 +2642,7 @@ function Game.ReadyConfirm(name, ready)
     local token
     if name == MYNAME then token = "player"
     elseif state.group and state.group.kind == "raid" then
-        for i, e in ipairs(state.group.members) do if e.name == name then token = "raid" .. i end end
+        for i, e in ipairs(state.group.members) do if (e.full or e.name) == name then token = "raid" .. i end end
     end
     if token then fire("READY_CHECK_CONFIRM", token, ready and true or false) end
 end

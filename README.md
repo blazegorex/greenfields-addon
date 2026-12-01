@@ -2,7 +2,7 @@
 
 The guild addon for **Greenfields** on WoW: Forever. Est. Mandurah, WA 6210.
 
-Rostering and raid signups, soft reserves with a loot desk, attendance, a Hall of Fame (and Shame) with 32 titles, Most Wanted (posters and bounties on the Alliance who do us over), a guild profession browser, a raid buff and camp planner, and the Neighbourhood Watch feed.
+Rostering and raid signups, soft reserves with a loot desk, attendance, a Hall of Fame (and Shame) with 32 titles, Most Wanted (posters and bounties on the Alliance who do us over), Pugs (star ratings for the pugs we group with, and a Pug finder that whispers the top-rated ones for raid night), a guild profession browser, a raid buff and camp planner, and the Neighbourhood Watch feed.
 
 ## Install (guildies)
 

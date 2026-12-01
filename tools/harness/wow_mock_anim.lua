@@ -481,9 +481,13 @@ end
 -- User input (driven by run.py)
 -------------------------------------------------------------------------------
 MOCK.hw = false
+-- MOCK.hwSeq: which click this is. Each outermost hardware event (a click, a key, a HardwareCall) gets
+-- the next number, so the mock can count what one click did (Game.BlockChat's perClick).
+MOCK.hwSeq = 0
 
 local function withHW(fn, ...)
     local prev = MOCK.hw
+    if not prev then MOCK.hwSeq = MOCK.hwSeq + 1 end
     MOCK.hw = true
     local res = MOCK.packn(R.pcall(fn, ...))
     MOCK.hw = prev
@@ -723,6 +727,7 @@ end
 --- Like HarnessCall but as a hardware event (a click on a Blizzard UI element)
 function MOCK.HardwareCall(label, fn, ...)
     local prev = MOCK.hw
+    if not prev then MOCK.hwSeq = MOCK.hwSeq + 1 end
     MOCK.hw = true
     local res = MOCK.packn(MOCK.Protect("harness", label, fn, ...))
     MOCK.hw = prev

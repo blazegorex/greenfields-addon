@@ -185,6 +185,7 @@ end
 local function makeCard(parent, page)
     local c = CreateFrame("Button", nil, parent)
     c.skin = UI:Nine(c, "card", "BACKGROUND", -6)
+    UI:Glass(c.skin, parent)
     -- a pool of light behind the trophy, kept inside the panel
     c.glow = c:CreateTexture(nil, "BACKGROUND", nil, 1)
     c.glow:SetTexture(T.tex.glow)

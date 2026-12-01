@@ -500,6 +500,10 @@ local function applyButtonColors(b, hover)
     local tc = (hover and s.textHover) or s.text
     if b.inactive then tc = C.dim end
     b.label:SetTextColor(tc[1], tc[2], tc[3], tc[4] or 1)
+    -- dark words on a gold face: a black shadow under them smears the letters
+    if b.label.SetShadowColor then
+        b.label:SetShadowColor(0, 0, 0, (tc[1] + tc[2] + tc[3] < 1.2) and 0 or 0.75)
+    end
     if b.icon and not b.icon.isGameIcon then b.icon:SetVertexColor(tc[1], tc[2], tc[3], tc[4] or 1) end
 end
 
@@ -1241,7 +1245,9 @@ function UI:Scroll(parent, opts)
         local cur = U.Clamp(self:GetVerticalScroll() or 0, 0, maxScroll)
         if cur ~= self:GetVerticalScroll() then self:SetVerticalScroll(cur) end
         self.bar:Update(self.contentHeight > 0 and h / self.contentHeight or 1, maxScroll > 0 and cur / maxScroll or 0)
-        self.fadeTop:SetShown(cur > 1)
+        -- a page's own scroll starts right under the banner, in its light: a dark fade there is a
+        -- dark box. It just clips; the bottom of the window is dark enough for its fade to vanish.
+        self.fadeTop:SetShown(cur > 1 and (opts.inCard or not opts.outside))
         self.fadeBottom:SetShown(cur < maxScroll - 1)
     end
     function sf:SetContentHeight(h)
@@ -1269,6 +1275,24 @@ end
 -- Rank decides the rim, so gold keeps its meaning: tier "hero" is the gold rim, for the one thing a
 -- page is about; the default is one fine lit edge and a soft drop; "plain" has no skin at all.
 -- Never nest cards: use UI:Well for tiles inside one.
+--- Panels on a page are a little see-through, so they catch the light the banner throws down the
+-- window (UI/MainFrame.lua). Anything floating over the game world stays solid: menus, dialogs and
+-- pop-ups have nothing of ours behind them. Glass(skin, owner, hero) fades a Nine if `owner` sits
+-- inside the main window.
+local GLASS, GLASS_HERO = 0.80, 0.84
+function UI:Glass(skin, owner, hero)
+    local f, depth = owner, 0
+    while f and depth < 16 do
+        if f.GetName and f:GetName() == "GreenfieldsMainFrame" then
+            skin:SetAlpha(hero and GLASS_HERO or GLASS)
+            return true
+        end
+        f = f.GetParent and f:GetParent()
+        depth = depth + 1
+    end
+    return false
+end
+
 function UI:Card(parent, opts)
     opts = opts or {}
     local c = self:Panel(parent, { 0, 0, 0, 0 }, false)
@@ -1276,6 +1300,7 @@ function UI:Card(parent, opts)
     if tier ~= "plain" then
         c.skin = self:Nine(c, tier == "hero" and "gold" or "card", "BACKGROUND", -6)
         c.rim = c.skin
+        self:Glass(c.skin, parent, tier == "hero")
     end
     c.body = CreateFrame("Frame", nil, c)
     if opts.title then
@@ -2039,7 +2064,8 @@ local function buildModal()
     d.scroll:SetScript("OnSizeChanged", function(self, w) d.edit:SetWidth(max(50, (w or 300) - 4)) end)
     d.scroll:SetScript("OnMouseDown", function() d.edit:SetFocus() end)
     -- scrolling body for long reads
-    d.body, d.bodyContent = UI:Scroll(d, { outside = true })
+    -- inCard: its fades match the dialog's panel, not the night behind a page
+    d.body, d.bodyContent = UI:Scroll(d, { outside = true, inCard = true })
     d.body:Hide()
     d.blocks = { used = {} }
     for kind in pairs(BLOCK_KINDS) do d.blocks[kind] = {} end

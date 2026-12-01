@@ -22,15 +22,34 @@
      levels under them). A killing blow collects every point since the last one; revenge is worth 1
      more, and a hand in the kill (the honour) is worth 1.
 
+     Put up by hand (N:PutUp): no death needed, a guildie just says so ("we've got mates on Alliance").
+     It's one point on their head, the same as a body but never a different guildie or a dog act; it
+     isn't a body (not a victim, not a prior, no revenge, not a sighting), but it makes them wanted and
+     a killing blow collects it along with anything else open. Ten up at once and twenty a day for each
+     person (alts count as their main; the day's count is per WoW account), one per enemy a day. Taken
+     down within 15 minutes (a wrong pick) it can go straight back up. Snooze and battlegrounds don't
+     stop it: it's on purpose. Names are cleaned the way the game writes them (one word, letters only,
+     a capital then small, accented and Cyrillic letters too). The adder's own look at them fills in a
+     face that's missing or wrong, once a session, and never in the first two minutes after a login or
+     /reload (a copy that missed an officer's tear-down could otherwise put the poster back up).
+
      Data: the replicated dataset "wanted" (code "wn"), one doc per thing that happened:
        death  "<victim>:<time>"     { k = "d", v = victim, e = enemy, r = race key, rn = race name,
                                       c = class file, s = sex (2 male, 3 female), l = level,
                                       vl = victim's level, g = guild, z = zone, t = time }
               "<victim>:<time>:<enemy>"   the same, a = 1, for each of the killer's mates
+       put-up "<adder>:m:<time>:<enemy>"  { k = "d", m = 1, v = adder, e = enemy, t = time,
+                                      w = "wanted for" (plain, 80 bytes at most) or nil,
+                                      r, rn, c, s, l, g as a death has them, all optional; never vl, a, z }
+              Death-shaped on purpose: v1.4.1 takes it and shows the poster, but until it updates it
+              counts it as if the adder had been killed: "Done over: <adder>" in the tooltip, maybe a
+              spread point more on the bounty, "Last seen: <when it went up> (<adder>)" as if the adder
+              had seen them, the enemy as the adder's nemesis (profile card, level 60 ceremony), and
+              revenge (+1) if the adder collects. Nothing errors and nothing collects wrongly.
        claim  "<hunter>:c:<time>"   { k = "c", by = hunter, e = enemy, kb = 1 for the killing blow
                                       (nil for a hand in it), z = zone, t = time }
-     Only the victim writes a death and only the hunter a claim; an officer can tear a poster down.
-     Every client works the same board out of the same docs.
+     Only the victim (or adder) writes a death and only the hunter a claim; an officer can tear a
+     poster down, put-ups included. Every client works the same board out of the same docs.
 
      Op "WS" { e = enemy, z = zone }: a wanted enemy's been spotted (guild, throttled per enemy).
 
@@ -42,8 +61,22 @@
        N:LastSeen(entry) -> { t, z, by } or nil             N:Retract(id), N:TearDown(name)
        N:Reports() -> the reports waiting on you            N:File(id, leaveOff), N:Drop(id)
        N:Preview(report[, who]) -> the poster as it'd be     N:Snooze(sec), N:Snoozed() -> seconds left
+       N:TargetInfo(unit?) -> { name, race, raceName, class, sex, level, guild } or nil, "none" |
+           "notenemy" | "hidden"                          (your target, when it's an enemy player)
+       N:CleanName(text) -> "Randy" from "randy mcgee" / "Randy-Realm", spelt the way the board knows them
+       N:PutUp(info) -> ok, reason, entry     info = { name, race, raceName, class, sex, level, guild, why }
+           reasons: "noname" | "guildie" | "self" | "already" | "daily" | "cap" | "notready" | "write"
+       N:TakeDown(name) -> how many of my own put-ups on them came down
+       N:CanRedo(name) -> my put-up on them is under 15 minutes old (down now, it can go back up)
+       N:PutUpRaces() -> { race keys the mugshots have }   N:PutUpClasses(race) -> { class files }
+       N:RaceName(key) -> "Night Elf"
+       N:PutUpCheck(name) -> nil, or the reason a PutUp on them would be refused right now
+       N.Sentence(text) -> text with a full stop, unless it already ends in . ! or ?
+     An entry on the board also has bodies (open real deaths), putUps = { {by, t, w, id} } (the open
+     put-ups, newest first), byHand (everything open was put up by hand) and lastActive.
      Fires GF_WANTED_CHANGED when the board moves, GF_WANTED_ASK(report) when a death wants an
-     answer, GF_WANTED_REPORTS when the waiting list changes, GF_WANTED_SNOOZE. ]]
+     answer, GF_WANTED_REPORTS when the waiting list changes, GF_WANTED_SNOOZE, and
+     GF_WANTED_PUTUP(entry, id) when I put someone up. ]]
 
 local _, GF = ...
 local API, U = GF.API, GF.Util
@@ -111,6 +144,14 @@ end
 local function plainField(v, n)
     return v == nil or (type(v) == "string" and Readable(v) and #v <= n and not v:find("|", 1, true))
 end
+
+--- "Being Alliance" -> "Being Alliance.", but "Ganked me!" stays as it is.
+local function sentence(s)
+    s = tostring(s or "")
+    if s == "" or s:find("[%.!%?]$") then return s end
+    return s .. "."
+end
+N.Sentence = sentence
 
 -- what the client says it saw, kept for /gf doctor
 local diag = { deaths = 0, named = 0, reads = 0, hidden = 0, recap = "not asked", why = "none yet", claims = 0, kbHidden = 0,
@@ -202,14 +243,17 @@ local function dogAct(d)
     return d.l > 0 and d.l - d.vl >= DOG_LEVELS
 end
 
---- Open deaths -> points, how many different guildies, how many dog acts.
+--- Open deaths -> points, how many different guildies, how many dog acts. A put-up by hand (m) is
+-- its point and nothing else: nobody was done over, so it's no guildie and no dog act.
 local function pointsFor(deaths)
     local pts, seen, spread, dogs = 0, {}, 0, 0
     for _, d in ipairs(deaths) do
         pts = pts + 1
-        local v = mainOf(d.v)
-        if not seen[v] then seen[v] = true; spread = spread + 1 end
-        if dogAct(d) then dogs = dogs + 1 end
+        if not d.m then
+            local v = mainOf(d.v)
+            if not seen[v] then seen[v] = true; spread = spread + 1 end
+            if dogAct(d) then dogs = dogs + 1 end
+        end
     end
     return pts + max(0, spread - 1) + dogs, spread, dogs
 end
@@ -237,7 +281,7 @@ local function buildBoard()
             -- copies: synced docs are never written to
             if d.k == "d" and type(d.v) == "string" then
                 p.deaths[#p.deaths + 1] = { id = id, t = d.t, v = d.v, l = d.l, vl = d.vl, r = d.r, rn = d.rn,
-                    c = d.c, s = d.s, g = d.g, z = d.z, a = d.a }
+                    c = d.c, s = d.s, g = d.g, z = d.z, a = d.a, m = d.m, w = d.w }
             elseif d.k == "c" and type(d.by) == "string" then
                 p.claims[#p.claims + 1] = { id = id, t = d.t, by = d.by, kb = d.kb, z = d.z }
             end
@@ -262,19 +306,25 @@ local function buildBoard()
     for _, p in ipairs(order) do
         tsort(p.deaths, byTime)
         tsort(p.claims, byTime)
+        local real = 0
         for _, d in ipairs(p.deaths) do
-            -- the latest look at them wins
+            -- the latest look at them wins (a put-up's look counts: someone had them targeted)
             p.race = d.r or p.race
             p.raceName = d.rn or p.raceName
             p.class = d.c or p.class
             p.sex = d.s or p.sex
             p.guild = d.g or p.guild
             if type(d.l) == "number" and d.l ~= 0 then p.level = d.l end
-            p.lastDeath, p.lastZone, p.lastVictim = d.t, d.z or p.lastZone, d.v
-            local v = mainOf(d.v)
-            p.victims[v] = (p.victims[v] or 0) + 1
+            p.lastActive = d.t
+            -- a put-up isn't a body: no victim, no prior, and nobody saw them anywhere
+            if not d.m then
+                real = real + 1
+                p.lastDeath, p.lastZone, p.lastVictim = d.t, d.z or p.lastZone, d.v
+                local v = mainOf(d.v)
+                p.victims[v] = (p.victims[v] or 0) + 1
+            end
         end
-        p.priors = #p.deaths
+        p.priors = real
         -- one kill can bring a killing blow and that same hunter's honour line: it's the kill, not both
         local kbs = {}
         for _, c in ipairs(p.claims) do
@@ -301,7 +351,7 @@ local function buildBoard()
                     local pts = pointsFor(open)
                     local hm, revenge = mainOf(c.by), false
                     for _, d in ipairs(open) do
-                        if mainOf(d.v) == hm then revenge = true break end
+                        if not d.m and mainOf(d.v) == hm then revenge = true break end
                     end
                     local h = hunter(c.by)
                     h.points = h.points + pts + (revenge and REVENGE or 0)
@@ -337,9 +387,21 @@ local function buildBoard()
         p.open = open
         p.bounty, p.spread, p.dogs = pointsFor(open)
         p.pack = 0          -- the open bodies they had a hand in rather than the killing blow
+        p.bodies = 0        -- the open ones that are bodies, not put-ups
+        p.putUps = {}       -- the open put-ups, newest first
         for _, d in ipairs(open) do
             if d.a then p.pack = p.pack + 1 end
+            if d.m then
+                p.putUps[#p.putUps + 1] = { by = d.v, t = d.t, w = d.w, id = d.id }
+            else
+                p.bodies = p.bodies + 1
+            end
         end
+        tsort(p.putUps, function(a, b)
+            if a.t ~= b.t then return a.t > b.t end
+            return a.by < b.by
+        end)
+        p.byHand = #open > 0 and p.bodies == 0
         p.lastClaim = p.history[#p.history]
         local spot = seenLocal[p.name]
         if type(spot) == "table" and type(spot.t) == "number" and (not p.lastDeath or spot.t > p.lastDeath) then
@@ -359,7 +421,8 @@ local function buildBoard()
     end
     tsort(wanted, function(a, b)
         if a.bounty ~= b.bounty then return a.bounty > b.bounty end
-        if (a.lastDeath or 0) ~= (b.lastDeath or 0) then return (a.lastDeath or 0) > (b.lastDeath or 0) end
+        -- then whoever's been in the news latest: a body or a put-up
+        if (a.lastActive or 0) ~= (b.lastActive or 0) then return (a.lastActive or 0) > (b.lastActive or 0) end
         return a.name < b.name
     end)
     tsort(dealt, function(a, b) return a.lastClaim.t > b.lastClaim.t end)
@@ -429,6 +492,9 @@ local function validDoc(id, d)
     if #d.e < 2 or #d.e > NAME_MAX or d.e:find("[|:]") then return false end
     if not plainField(d.z, 64) then return false end
     if d.k == "d" then
+        -- a put-up by hand: m = 1, maybe what they're wanted for, and nobody's level or a mate's mark
+        if not (d.m == nil or d.m == 1) or not plainField(d.w, 80) then return false end
+        if d.m == 1 and (d.a ~= nil or d.vl ~= nil) then return false end
         return type(d.v) == "string" and plainField(d.r, 24) and plainField(d.rn, 32) and plainField(d.c, 16)
             and plainField(d.g, 48) and (d.s == nil or d.s == 2 or d.s == 3)
             and (d.l == nil or type(d.l) == "number") and (d.vl == nil or type(d.vl) == "number")
@@ -485,6 +551,12 @@ local CLIMB_LINES = {
     "{enemy} again, this time {victim}. That's {points} on their head now.",
     "{victim} is the latest to get rolled by {enemy}. {points} and climbing.",
 }
+-- someone put up by hand (a mate, a joke) who's now actually done one of us
+local HAND_LINES = {
+    "{enemy} was only on the poles for a laugh. Then they did over {victim}. Nobody's laughing: {points}.",
+    "Turns out {enemy} earned the poster. {victim}'s the proof. {points} on their head now.",
+    "{enemy} took being put up personally and rolled {victim}. Bounty's {points}.",
+}
 local CLAIM_LINES = {
     "{hunter} collected {points} on {enemy}. Paid in full.",
     "Street justice: {hunter} dropped {enemy} and walked off with {points}.",
@@ -520,6 +592,9 @@ local function record(s, why, ctx, crew)
     if not me or type(s.name) ~= "string" then return end
     local before = N:Get(s.name)
     local wasOpen = before and before.status == "wanted" and before.bounty or 0
+    -- their first body is news even when they were already up by hand
+    local wasBodies = before and before.status == "wanted" and (before.bodies or #before.open) or 0
+    local byHand = wasBodies == 0 and wasOpen > 0
     -- stamped when it happened, not when it was worked out, so a quick revenge still settles it
     local t = ctx.t or API.ServerTime()
     local id = me .. ":" .. t
@@ -555,12 +630,13 @@ local function record(s, why, ctx, crew)
         -- a pack always makes the Watch
         feed("wanted", fill(U.Pick(GANG_LINES), vars), { key = "wanted:" .. me .. ":" .. t, icon = "skull", toast = true })
     else
-        local fresh = wasOpen == 0
-        -- the first price and every jump past a round number make the Watch; the rest just move the poster
+        local fresh = wasBodies == 0
+        -- the first body and every jump past a round number make the Watch; the rest just move the poster
         local milestone = fresh or (wasOpen < 5 and p.bounty >= 5) or (wasOpen < 10 and p.bounty >= 10)
             or (wasOpen < 20 and p.bounty >= 20)
         if milestone then
-            feed("wanted", fill(U.Pick(fresh and DEATH_LINES or CLIMB_LINES), vars),
+            local lines = (byHand and HAND_LINES) or (fresh and DEATH_LINES) or CLIMB_LINES
+            feed("wanted", fill(U.Pick(lines), vars),
                 { key = "wanted:" .. s.name .. ":" .. t, icon = "skull", toast = not fresh })
         end
     end
@@ -583,7 +659,7 @@ local function settle(name, kb, t, zone)
     local pts = pointsFor(open)
     local revenge, mm = false, mainOf(me)
     for _, d in ipairs(open) do
-        if mainOf(d.v) == mm then revenge = true break end
+        if not d.m and mainOf(d.v) == mm then revenge = true break end
     end
     local d = { k = "c", by = me, e = name, kb = kb and 1 or nil, z = fit(zone, 64), t = t }
     if not validDoc(id, d) or not GF.Store:Put(DATA, id, d) then return true end
@@ -667,6 +743,8 @@ function N:Preview(r, who)
     e.bounty, e.spread, e.dogs = pointsFor(open)
     e.open, e.status, e.priors = open, "wanted", (p and p.priors or 0) + 1
     e.pack = (p and p.status == "wanted" and p.pack or 0) + (who ~= r.killer and 1 or 0)
+    e.bodies = (p and p.status == "wanted" and p.bodies or 0) + 1
+    e.putUps = p and p.status == "wanted" and p.putUps or {}
     e.victims, e.history = p and p.victims or {}, p and p.history or {}
     e.seen = { t = r.t, z = r.zone }
     return e
@@ -722,7 +800,37 @@ function N:Retract(id)
     return GF.Store:Delete(DATA, id)
 end
 
---- Officers: the open reports about `name` come down. Bounties already paid stay paid.
+local PUT_REDO = 900        -- a put-up taken down this soon was a wrong pick: it can go straight back up
+
+--- My own open put-ups on `name` come down -> how many. Anything they've done since stays up.
+-- Down within PUT_REDO of going up, the day's wait on that name is lifted (fix it and put it back).
+function N:TakeDown(name)
+    local me, p = API.MyKey(), self:Get(name)
+    local n = 0
+    if not me then return 0 end
+    local now, redo = API.ServerTime(), false
+    for _, d in ipairs(p and p.open or {}) do
+        if d.m and d.v == me and GF.Store:Delete(DATA, d.id) then
+            n = n + 1
+            if type(d.t) == "number" and now - d.t < PUT_REDO then redo = true end
+        end
+    end
+    local l = redo and localState()
+    if l and type(l.putAt) == "table" then l.putAt[name] = nil end
+    return n
+end
+
+--- Whether my own put-up on `name` could still come down and go straight back up.
+function N:CanRedo(name)
+    local me, p = API.MyKey(), self:Get(name)
+    local now = API.ServerTime()
+    for _, d in ipairs(p and p.status == "wanted" and p.open or {}) do
+        if d.m and d.v == me and type(d.t) == "number" and now - d.t < PUT_REDO then return true end
+    end
+    return false
+end
+
+--- Officers: the open reports about `name` come down, put-ups included. Bounties already paid stay paid.
 function N:TearDown(name)
     local p = self:Get(name)
     local n = 0
@@ -742,6 +850,7 @@ local byName = {}     -- name -> the same sighting, for reads where the GUID's h
 local myGUID
 local pending         -- the death being worked out
 local lastEnemy = 0   -- when any enemy player was last about
+local faceUp          -- below: a put-up's face filled in from a look at them
 
 local function me()
     if not myGUID then myGUID = API.UnitGUID("player") end
@@ -849,6 +958,7 @@ local function readUnit(unit, how)
     fromGUID(s)
     if s.name then byName[s.name] = s end
     if s.name and not pending then sighted(s) end
+    if s.name and not pending and (s.race or s.class) then GF:Safe("wanted:face", faceUp, s) end
     return s
 end
 N.ReadUnit = readUnit
@@ -870,6 +980,348 @@ local function prune()
         if now - (s.t or 0) > 300 then
             seen[id] = nil
             if s.name and byName[s.name] == s then byName[s.name] = nil end
+        end
+    end
+end
+
+-------------------------------------------------------------------------------
+-- Put up by hand: no death needed, a guildie just says so ("we've got mates on Alliance"). One point
+-- on their head, and whoever drops them collects it with anything else that's open on them.
+-------------------------------------------------------------------------------
+local PUT_MAX = 10          -- your own put-ups open at once (a main and their alts together)
+local PUT_DAY = 20          -- and this many a day, taken down or not: the Watch hears every one
+local PUT_GAP = 86400       -- one put-up per enemy a day, collected or not
+local FACE_SETTLE = 120     -- after a login or /reload, no filling faces in till the sync's had its go
+local loginAt               -- API.Time() at the last login or /reload
+local wroteUp = {}          -- ids of the put-ups this session wrote (fresh: no tear-down can be missing)
+local WHY_MAX, WHY_BYTES = 60, 80   -- "wanted for": 60 letters, and never past what a doc may hold
+local RACE_ORDER = { "human", "dwarf", "nightelf", "gnome", "skyborne" }
+local CLASS_ORDER = { "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST", "SHAMAN", "MAGE", "WARLOCK", "DRUID" }
+
+local PUT_LINES = {
+    "{adder} put {enemy} on the poles. Wanted for: {why} {points} on their head.",
+    "New face on the poles, courtesy of {adder}: {enemy}. The charge: {why} {points} to whoever drops them.",
+    "{adder} dobbed in {enemy}. Charge sheet says: {why} Cops weren't interested, so it's {points} on the street instead.",
+}
+local PUT_QUIET_LINES = {
+    "{adder} put {enemy} on the poles. No reason given, none needed. {points} on their head.",
+    "Word down the laneway: {adder} wants {enemy} sorted. Didn't say why and nobody asked. {points}.",
+    "{enemy}'s mugshot just went up, courtesy of {adder}. Charges pending. {points} to whoever drops them.",
+}
+-- already on the poles: another name on the charge sheet
+local PUT_MORE_LINES = {
+    "{adder}'s added their two cents on {enemy}: {why} Up to {points}.",
+    "Another one for {enemy}'s charge sheet, from {adder}: {why} That's {points} now.",
+    "{adder} reckons {enemy} wasn't wanted enough. Added: {why} {points} on their head.",
+}
+local PUT_MORE_QUIET_LINES = {
+    "{adder}'s signed {enemy}'s poster too. No reason, just vibes. Up to {points}.",
+    "{enemy}'s fan club grows: {adder} wants them sorted as well. {points} now.",
+    "{adder} put their name to {enemy}'s poster. That's {points}.",
+}
+
+--- The races and classes there are mugshots for: { races = {key...}, classes = {[race] = {CLASS...}},
+-- any = {[CLASS] = true} }. Worked out from the art itself, so a new face needs no change here.
+local cast
+local function castOf()
+    if cast then return cast end
+    local A = GF.WantedArt
+    if type(A) ~= "table" or type(A.mugs) ~= "table" then return { races = {}, classes = {}, any = {} } end
+    local have, any = {}, {}
+    for key in pairs(A.mugs) do
+        local r, c = tostring(key):match("^(%a+)_(%a+)_[mf]$")
+        if r and r ~= "unknown" then
+            have[r] = have[r] or {}
+            have[r][c:upper()] = true
+            any[c:upper()] = true
+        end
+    end
+    local races, placed = {}, {}
+    for _, r in ipairs(RACE_ORDER) do
+        if have[r] then races[#races + 1] = r; placed[r] = true end
+    end
+    local extra = {}
+    for r in pairs(have) do if not placed[r] then extra[#extra + 1] = r end end
+    tsort(extra)
+    for _, r in ipairs(extra) do races[#races + 1] = r end
+    local known = {}
+    for _, c in ipairs(CLASS_ORDER) do known[c] = true end
+    local classes = {}
+    for _, r in ipairs(races) do
+        local list, more = {}, {}
+        for _, c in ipairs(CLASS_ORDER) do
+            if have[r][c] then list[#list + 1] = c end
+        end
+        for c in pairs(have[r]) do if not known[c] then more[#more + 1] = c end end
+        tsort(more)
+        for _, c in ipairs(more) do list[#list + 1] = c end
+        classes[r] = list
+    end
+    cast = { races = races, classes = classes, any = any }
+    return cast
+end
+
+function N:PutUpRaces() return castOf().races end
+
+--- The classes there's a face for with this race; every class there's any face for with no race.
+function N:PutUpClasses(race)
+    local c = castOf()
+    if race and c.classes[race] then return c.classes[race] end
+    local list = {}
+    for _, k in ipairs(CLASS_ORDER) do if c.any[k] then list[#list + 1] = k end end
+    return list
+end
+
+function N:RaceName(key) return RACE_NAMES[key or ""] end
+
+local function hasClass(list, class)
+    for _, c in ipairs(list or {}) do if c == class then return true end end
+    return false
+end
+
+--- One UTF-8 letter, small or capital. ASCII, the accented Latin ones (Latin-1: é/É, ñ/Ñ, ø/Ø) and
+-- Cyrillic; anything else is left as it is.
+local function caseChar(ch, up)
+    local n = #ch
+    if n == 1 then return up and ch:upper() or ch:lower() end
+    if n ~= 2 then return ch end
+    local a, b = ch:byte(1, 2)
+    if a == 0xC3 then
+        -- capitals 80-9E (but 97 is ×), smalls A0-BE (but B7 is ÷); ß (9F) and ÿ (BF) have no pair here
+        if up and b >= 0xA0 and b <= 0xBE and b ~= 0xB7 then return string.char(a, b - 0x20) end
+        if not up and b >= 0x80 and b <= 0x9E and b ~= 0x97 then return string.char(a, b + 0x20) end
+    elseif a == 0xD0 then
+        if up and b >= 0xB0 and b <= 0xBF then return string.char(0xD0, b - 0x20) end            -- а-п
+        if not up and b >= 0x90 and b <= 0x9F then return string.char(0xD0, b + 0x20) end        -- А-П
+        if not up and b >= 0xA0 and b <= 0xAF then return string.char(0xD1, b - 0x20) end        -- Р-Я
+        if not up and b >= 0x80 and b <= 0x8F then return string.char(0xD1, b + 0x10) end        -- Ѐ-Џ
+    elseif a == 0xD1 then
+        if up and b >= 0x80 and b <= 0x8F then return string.char(0xD0, b + 0x20) end            -- р-я
+        if up and b >= 0x90 and b <= 0x9F then return string.char(0xD0, b - 0x10) end            -- ѐ-џ
+    end
+    return ch
+end
+
+local UTF8_CHAR = "[%z\1-\127\194-\244][\128-\191]*"
+
+--- "éMILE" -> "Émile": a capital, then small, the way the game writes every name.
+local function nameCase(s)
+    local out, first = {}, true
+    for ch in s:gmatch(UTF8_CHAR) do
+        out[#out + 1] = caseChar(ch, first)
+        first = false
+    end
+    return concat(out)
+end
+
+local function foldCase(s)
+    local out = {}
+    for ch in s:gmatch(UTF8_CHAR) do out[#out + 1] = caseChar(ch, false) end
+    return concat(out)
+end
+
+--- "randy mcgee" / "Randy-Realm" / " RANDY " / "randy," -> "Randy", or nil. First word only (Forever's
+-- names are the first name), letters only (a game name has no digits, no punctuation and no emoji),
+-- 2 to 12 letters, a capital and the rest small, and spelt the way the board or the street already
+-- knows them if it does.
+function N:CleanName(text)
+    if type(text) ~= "string" or not Readable(text) then return nil end
+    -- ASCII classes spelt out: %s and %p follow the C locale, which can take the second byte of an
+    -- accented letter for a space or a full stop
+    local name = text:match("^[ \t\r\n]*([^ \t\r\n%-]+)")
+    if not name then return nil end
+    -- "Randy," / "Randy." / "Randy!": the punctuation after the name isn't part of it
+    name = name:gsub("[\33-\47\58-\64\91-\96\123-\126]+$", "")
+    -- anything else that isn't a letter: not a name. 4-byte UTF-8 is emoji and the like.
+    if name:find("[%z\1-\64\91-\96\123-\127]") or name:find("[\240-\255]") then return nil end
+    local letters = 0
+    for _ in name:gmatch(UTF8_CHAR) do letters = letters + 1 end
+    if letters < 2 or letters > 12 or #name > NAME_MAX then return nil end
+    name = nameCase(name)
+    local low = foldCase(name)
+    for known in pairs(self:Board().byName) do
+        if foldCase(known) == low then return known end
+    end
+    for known in pairs(byName) do
+        if type(known) == "string" and foldCase(known) == low then return known end
+    end
+    return name
+end
+
+--- Your target (or `unit`), when it's an enemy player: { name, race, raceName, class, sex, level,
+-- guild } or nil, "none" (nothing targeted) | "notenemy" | "hidden" (the client won't say who).
+function N:TargetInfo(unit)
+    unit = type(unit) == "string" and unit or "target"
+    if not API.UnitExists(unit) then return nil, "none" end
+    if not enemyPlayer(unit) then return nil, "notenemy" end
+    local name = API.UnitName(unit)
+    name = name and API.Key(name)
+    if not name then return nil, "hidden" end
+    local info = { name = name }
+    local raceFile, raceLoc = API.UnitRace(unit)
+    info.race = raceKey(raceFile)
+    info.raceName = info.race and CleanString(raceLoc) or nil
+    info.class = API.UnitClassFile(unit)
+    local sex = CleanNumber(call("UnitSex", unit))
+    info.sex = (sex == 2 or sex == 3) and sex or nil
+    local lvl = API.UnitLevel(unit)
+    info.level = lvl ~= 0 and lvl or nil
+    local g = CleanString(call("GetGuildInfo", unit))
+    info.guild = (g and g ~= "") and g or nil
+    return info
+end
+
+--- "Wanted for": trimmed, no "|", cut on a letter (not a byte) at 60 letters or 80 bytes, "" -> nil.
+local function cutWhy(s)
+    if type(s) ~= "string" or not Readable(s) then return nil end
+    -- ASCII spelt out: %c and %s follow the C locale, which can take part of an accented letter for one
+    s = s:gsub("|", ""):gsub("[%z\1-\31\127]", " ")
+    s = s:gsub("^[%.,;: ]+", ""):gsub(" +$", "")
+    local n, cut, i = 0, 0, 1
+    while i <= #s do
+        local b = s:byte(i)
+        local len = (b >= 0xF0 and 4) or (b >= 0xE0 and 3) or (b >= 0xC0 and 2) or 1
+        if n >= WHY_MAX or i + len - 1 > WHY_BYTES then break end
+        n, cut, i = n + 1, i + len - 1, i + len
+    end
+    -- a trailing full stop or comma doubles up with the sentence it goes in; ! and ? stay
+    s = s:sub(1, cut):gsub("[%., ;:]+$", "")
+    return s ~= "" and s or nil
+end
+N.CutWhy = cutWhy   -- for the harness
+
+--- My (and my alts') open put-ups -> how many, and the one on `name` if there is.
+local function myPutUps(me, name)
+    local n, onName, mm = 0, nil, mainOf(me)
+    for _, p in ipairs(N:Board().wanted) do
+        for _, d in ipairs(p.open) do
+            if d.m and (d.v == me or mainOf(d.v) == mm) then
+                n = n + 1
+                if p.name == name then onName = d end
+            end
+        end
+    end
+    return n, onName
+end
+
+--- The put-ups made on this WoW account in the last day: { [name] = time }, and a list of times.
+local function putLog(l, now)
+    local putAt = type(l and l.putAt) == "table" and l.putAt or {}
+    local log = type(l and l.putLog) == "table" and l.putLog or {}
+    for k, at in pairs(putAt) do
+        if type(at) ~= "number" or now - at >= PUT_GAP or at > now + 60 then putAt[k] = nil end
+    end
+    local keep = {}
+    for _, at in ipairs(log) do
+        if type(at) == "number" and now - at < PUT_GAP and at <= now + 60 then keep[#keep + 1] = at end
+    end
+    if l then l.putAt, l.putLog = putAt, keep end
+    return putAt, keep
+end
+
+--- Why a put-up on `name` (already cleaned) would be turned away right now, or nil.
+local function putBlocked(me, name)
+    if not me or not GF.Store or not GF.Store.All then return "notready" end
+    -- before the guild's known the doc would land in the wrong place, and before the roster's in a
+    -- guildie's name looks like anyone's
+    local R = GF.Roster
+    if not GF.guildReady or GF.gdbKey == "_noguild" or not (R and R.Count and R:Count() > 0) then return "notready" end
+    if name == me then return "self" end
+    if (R.IsMember and R:IsMember(name)) or (R.WasMember and R:WasMember(name)) then return "guildie" end
+    local open, already = myPutUps(me, name)
+    if already then return "already" end
+    local now, mm = API.ServerTime(), mainOf(me)
+    for _, d in pairs(GF.Store:All(DATA)) do
+        if type(d) == "table" and d.m == 1 and d.e == name and type(d.t) == "number" and now - d.t < PUT_GAP
+            and (d.v == me or mainOf(d.v) == mm) then
+            return "daily"
+        end
+    end
+    -- taken down and put straight back up is the same thing twice, and the street hears it twice
+    local putAt, log = putLog(localState(), now)
+    if type(putAt[name]) == "number" then return "daily" end
+    if open >= PUT_MAX or #log >= PUT_DAY then return "cap" end
+    return nil
+end
+
+--- Whether a put-up on `name` would go through right now -> nil, or the reason it wouldn't.
+function N:PutUpCheck(name)
+    local clean = self:CleanName(name)
+    if not clean then return "noname" end
+    return putBlocked(API.MyKey(), clean)
+end
+
+--- Puts someone up on the poles by hand -> ok, reason, entry.
+-- info = { name (required), race, raceName, class, sex, level, guild, why }
+function N:PutUp(info)
+    if type(info) ~= "table" then return false, "noname" end
+    local me = API.MyKey()
+    if not me or not GF.Store or not GF.Store.All then return false, "notready" end
+    local name = self:CleanName(info.name)
+    if not name then return false, "noname" end
+    local why = putBlocked(me, name)
+    if why then return false, why end
+    local now = API.ServerTime()
+    -- only a face the art has: anything else is the hood
+    local A = castOf()
+    local named = raceKey(info.race)
+    local race = named and A.classes[named] and named or nil
+    local class = type(info.class) == "string" and Readable(info.class) and info.class:upper() or nil
+    if class and not (race and hasClass(A.classes[race], class) or (not race and A.any[class])) then class = nil end
+    local level = CleanNumber(info.level)
+    if level and (level ~= floor(level) or level < -1 or level == 0 or level > 255) then level = nil end
+    local d = {
+        k = "d", m = 1, v = me, e = name, t = now, w = cutWhy(info.why),
+        r = race, rn = named and fit(info.raceName, 32) or nil, c = class,
+        s = (info.sex == 2 or info.sex == 3) and info.sex or nil, l = level, g = fit(info.guild, 48),
+    }
+    local id = me .. ":m:" .. now .. ":" .. name
+    if GF.Store:Get(DATA, id) then return false, "already" end
+    local before = self:Get(name)
+    local wasUp = before and before.status == "wanted"
+    if not validDoc(id, d) or not GF.Store:Put(DATA, id, d) then return false, "write" end
+    wroteUp[id] = true
+    local l = localState()
+    if l then
+        local putAt, log = putLog(l, now)
+        putAt[name] = now
+        log[#log + 1] = now
+    end
+    local p = self:Get(name) or { name = name, bounty = 1, status = "wanted" }
+    local vars = { adder = nameOf(me), enemy = enemyText(p), why = d.w and sentence(d.w), points = N:PointsText(p.bounty) }
+    local lines = wasUp and (d.w and PUT_MORE_LINES or PUT_MORE_QUIET_LINES) or (d.w and PUT_LINES or PUT_QUIET_LINES)
+    feed("wanted", fill(U.Pick(lines), vars), { key = "wanted:m:" .. me .. ":" .. now, icon = "skull", toast = false })
+    GF:Fire("GF_WANTED_PUTUP", p, id)
+    return true, nil, p
+end
+
+--- A look at someone I put up with no face (half a one, or a wrong guess): the poster gets theirs.
+-- Once a name a session, and only off what the client would read out plainly (readUnit's Cleaned
+-- values). A rewrite is newer than anything before it, tear-downs included, so not while this copy
+-- may still be missing one: never in the first FACE_SETTLE seconds after a login or /reload, unless
+-- this session put the poster up itself.
+local faced = {}
+faceUp = function(s)
+    if faced[s.name] then return end
+    local me = API.MyKey()
+    local p = me and N:Get(s.name)
+    if not p or p.status ~= "wanted" then return end
+    local settled = loginAt and API.Time() - loginAt >= FACE_SETTLE
+    for _, d in ipairs(p.open) do
+        local wrong = (s.race and d.r ~= s.race) or (s.class and d.c ~= s.class) or not d.r or not d.c
+        if d.m and d.v == me and wrong and (settled or wroteUp[d.id]) then
+            faced[s.name] = true
+            local cur = GF.Store:Get(DATA, d.id)
+            if type(cur) == "table" then
+                local nd = {}
+                for k, v in pairs(cur) do nd[k] = v end
+                if s.race then nd.r, nd.rn = fit(s.race, 24), fit(s.raceName, 32) end
+                nd.c = fit(s.class, 16) or nd.c
+                nd.s = (s.sex == 2 or s.sex == 3) and s.sex or nd.s
+                if type(s.level) == "number" and s.level ~= 0 then nd.l = s.level end
+                nd.g = fit(s.guild, 48) or nd.g
+                if validDoc(d.id, nd) then GF.Store:Put(DATA, d.id, nd) end
+            end
         end
     end
 end
@@ -1315,11 +1767,21 @@ local function onUnitTooltip(tooltip)
     if not p then return end
     if p.status == "wanted" then
         tooltip:AddLine(("|T%s:14:14:0:0|t WANTED: %s on their head"):format(SKULL, N:PointsText(p.bounty)), 1, 0.30, 0.24)
-        local done = p.spread > 1 and ("Done over %d of us, %d different."):format(#p.open, p.spread) or ("Done over %d of us."):format(#p.open)
-        tooltip:AddLine(done .. " Priors: " .. p.priors .. ".", 0.85, 0.76, 0.62)
+        local bodies = p.bodies or #p.open
+        local done
+        if bodies == 0 then
+            local u = p.putUps and p.putUps[1]
+            done = sentence("Put up by " .. (u and U.StripCodes(nameOf(u.by)) or "hand") .. ((u and u.w) and (": " .. u.w) or ""))
+        else
+            done = p.spread > 1 and ("Done over %d of us, %d different."):format(bodies, p.spread) or ("Done over %d of us."):format(bodies)
+            if p.putUps and #p.putUps > 0 then done = done .. " Put up by hand too." end
+        end
+        if (p.priors or 0) > 0 then done = done .. " Priors: " .. p.priors .. "." end
+        tooltip:AddLine(done, 0.85, 0.76, 0.62, true)
     else
         local by = p.lastClaim and (" Last sorted out by " .. U.StripCodes(nameOf(p.lastClaim.by)) .. ".") or ""
-        tooltip:AddLine(("Known to Greenfields. Priors: %d.%s"):format(p.priors, by), 0.85, 0.76, 0.62)
+        local priors = (p.priors or 0) > 0 and (" Priors: %d."):format(p.priors) or ""
+        tooltip:AddLine(("Known to Greenfields.%s%s"):format(priors, by), 0.85, 0.76, 0.62)
     end
     if type(tooltip.Show) == "function" then tooltip:Show() end
 end
@@ -1344,7 +1806,9 @@ function N:DoctorLines(add)
         tostring(fmtToPattern(CleanString(G("COMBATLOG_HONORGAIN"))) ~= nil))
     add("Most Wanted list: %d clicks to target; last thing the client blocked for Greenfields: %s", diag.clicks, diag.blocked)
     local b = self:Board()
-    add("Most Wanted board: %d wanted, %d dealt with, %d bounty hunters", #b.wanted, #b.dealt, #b.hunters)
+    local byHand = 0
+    for _, p in ipairs(b.wanted) do if p.byHand then byHand = byHand + 1 end end
+    add("Most Wanted board: %d wanted (%d put up by hand), %d dealt with, %d bounty hunters", #b.wanted, byHand, #b.dealt, #b.hunters)
 end
 
 -------------------------------------------------------------------------------
@@ -1382,6 +1846,7 @@ function N:OnInit()
 end
 
 function N:OnLogin()
+    loginAt = API.Time()
     API.TooltipPostCall("Unit", onUnitTooltip)
     -- in a fight with enemy players about, keep an eye on the nameplates (who's on you)
     GF:Ticker(1, function()

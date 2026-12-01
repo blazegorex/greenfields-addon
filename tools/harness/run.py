@@ -296,7 +296,8 @@ FAKE_MEMBERS = [
     ("Fitzy", "ROGUE", "Human", 60, 4, "Booty Bay", "", "", False),
     ("Spenny", "DRUID", "NightElf", 33, 4, "Ashenvale", "alt of Spencer", "", False),
 ]
-PUG = dict(name="Randy", cls="ROGUE", race="Human", level=60, realm="Yojamba")
+PUG = dict(name="Randy", cls="ROGUE", race="Human", level=60, realm="Yojamba")   # no surname: Sim.add_pug makes pugs with one
+GUILD_SURNAME = "Greenfield"
 RAID_FAKES = ["Davo", "Kylie", "Macca", "Sheila", "Gazza", "Tazza", "Randy"]
 GUILD_RANKS = ["Guild Master", "Officer", "Veteran", "Member", "Initiate"]
 HYJAL = {"name": "Hyjal Summit", "type": "raid", "difficultyID": 1, "difficultyName": "Normal", "maxPlayers": 20,
@@ -324,12 +325,13 @@ def build_world(n_clients):
         defs.append(dict(name="Client%d" % i, cls="WARRIOR", race="Human", level=60, rank=3, money=1000, zone="Stormwind City",
                          profs={}, known=[], bags=[(6948, 1)], pvp=(0, 0, 0)))
     world = []
+    # guildies go by "Name Greenfield", the way GetGuildRosterInfo spells them (UnitFullName agrees)
     for d in defs:
-        world.append({"name": d["name"], "realm": REALM, "class": d["cls"], "race": d["race"], "faction": "Alliance",
-                      "level": d["level"], "guid": guid_for(d["name"]), "sex": 2, "client": True})
+        world.append({"name": d["name"], "surname": GUILD_SURNAME, "realm": REALM, "class": d["cls"], "race": d["race"],
+                      "faction": "Alliance", "level": d["level"], "guid": guid_for(d["name"]), "sex": 2, "client": True})
     for (name, cls, race, level, *_rest) in FAKE_MEMBERS:
-        world.append({"name": name, "realm": REALM, "class": cls, "race": race, "faction": "Alliance", "level": level,
-                      "guid": guid_for(name), "sex": 2, "client": False})
+        world.append({"name": name, "surname": GUILD_SURNAME, "realm": REALM, "class": cls, "race": race,
+                      "faction": "Alliance", "level": level, "guid": guid_for(name), "sex": 2, "client": False})
     world.append({"name": PUG["name"], "realm": PUG["realm"], "class": PUG["cls"], "race": PUG["race"],
                   "faction": "Alliance", "level": PUG["level"], "guid": guid_for(PUG["name"] + "-" + PUG["realm"]),
                   "sex": 2, "client": False})
@@ -477,6 +479,26 @@ class Client:
     def set_scenario(self, label):
         self.MOCK.scenario = label
 
+    def unit_menu(self, token, which=None, secret=False):
+        """Right-clicks the unit frame for `token` (Game.OpenUnitMenu): every Menu.ModifyMenu callback for
+        the menu's tag runs (MENU_UNIT_PARTY for partyN, MENU_UNIT_RAID_PLAYER for raidN, ...; `which`
+        picks another), with contextData = {which, unit, name, surname}; secret=True makes name and surname
+        secret. Returns what the addon added: [{"kind": "divider"|"title"|"button", "text", "enabled",
+        "where", "entries"}] (entries: a submenu). click_menu clicks one of the buttons."""
+        opts = {"secret": bool(secret)}
+        if which:
+            opts["which"] = which
+        menu = self.Game.OpenUnitMenu(token, self.rt.execute("return " + to_lua(opts)))
+        return self.jsonv(menu.entries)
+
+    def click_menu(self, text):
+        """Clicks the button labelled `text` (exact, else the first containing it) on the menu unit_menu
+        opened last, as a hardware event. Returns (True, None) or (False, "missing"|"disabled"|"no menu")."""
+        r = self.Game.ClickMenu(text)
+        if isinstance(r, tuple):
+            return bool(r[0]), (u8(r[1]) if len(r) > 1 else None)
+        return bool(r), None
+
     @property
     def GF(self):
         return self.G.Greenfields
@@ -521,6 +543,7 @@ class Sim:
         self.whispered = {}        # op -> addon whispers that actually arrived
         self.bounced = []          # whispers the "server" refused: {from, target, op, bare}
         self.bare_on_purpose = False   # a test sending a bare name itself: the run-wide guard leaves it alone
+        self.pugs = {}             # pugs by full name (add_pug)
         self.ticks = 0
         Sim.made.append(self)
 
@@ -582,17 +605,70 @@ class Sim:
 
     def reach(self, target):
         """Who a whisper to `target` gets to, the way the real client works it out: Forever wants the
-        full "Name Surname" the guild roster shows, and looks the person up by the first word. Returns
-        (client or None, bounced, bare). No client and no bounce: someone online without the addon."""
+        full "Name Surname" the guild roster shows. A pug (add_pug) is only found by their exact full
+        name; a guildie by the first word, and a "Name Surname" with someone else's surname bounces.
+        Returns (client or None, bounced, bare). No client and no bounce: someone online without the addon."""
         t = target or ""
         bare = " " not in t and "-" not in t       # "Randy-Yojamba" is what the raid list hands over
         first = re.split(r"[ -]", t)[0]
         if bare:
             return None, True, True
+        if t in self.pugs:
+            return None, not self.pugs[t].get("online", True), False
+        if self.wrong_surname(t):
+            return None, True, False
         c = self.by_name.get(first)
         if c:
             return (c, False, False) if c.online else (None, True, False)
         return None, first not in self.world, False
+
+    def wrong_surname(self, target):
+        """True when `target` is "First Surname" and nobody goes by it: the first name's world record has
+        another surname (a guildie's is Greenfield), or the first name only belongs to pugs."""
+        m = re.match(r"^([^ -]+) (.+)$", target or "")
+        if not m or target in self.pugs:
+            return False
+        first, surname = m.groups()
+        w = self.world.get(first)
+        if w is not None and w.get("surname"):
+            return w["surname"] != surname
+        return any(p["name"] == first for p in self.pugs.values())
+
+    def add_pug(self, first, surname, cls, race, level, guild=None, guid=None, online=True):
+        """A pug: someone outside the guild, with a surname, whom the clients only know once they meet.
+        Registered in sim.world and sim.pugs under the full name, and in every client's MOCK.world
+        (W.byFull, never W.byName, so they can share a guildie's first name). guid defaults to
+        guid_for(full name), distinct from everyone's. Whispers and invites reach them only on the exact
+        full name (online=False: they bounce). set_group takes the full name; GetGuildInfo answers
+        `guild`. Returns their record."""
+        full = "%s %s" % (first, surname)
+        if full in self.world:
+            raise ValueError("add_pug: %s is already in the world" % full)
+        g = guid or guid_for(full)
+        if guid is None and any(w.get("guid") == g for w in self.world.values()):
+            raise ValueError("add_pug: guid clash for %s" % full)
+        rec = {"name": first, "surname": surname, "realm": REALM, "class": cls, "race": race, "faction": "Alliance",
+               "level": level, "guid": g, "sex": 2, "client": False}
+        if guild:
+            rec["guildName"] = guild
+        for c in self.clients:
+            c.Game.AddPlayer(c.rt.execute("return " + to_lua(rec)))
+        rec = dict(rec, online=online, full=full)
+        self.world[full] = rec
+        self.pugs[full] = rec
+        return rec
+
+    def pug_whisper(self, c, full, text, sender=None, guid=True):
+        """Pug `full` whispers client c (CHAT_MSG_WHISPER next tick). sender: the raw sender string the
+        event carries, untouched (default the full name; try "Randy", "Randy-Arugal"). guid: True = theirs
+        as arg 12, a string = that one, None/False = none."""
+        p = self.pugs[full]
+        g = p["guid"] if guid is True else (guid or None)
+        opts = {"rawSender": True}
+        if g:
+            opts["guid"] = g
+        raw = sender if sender is not None else full
+        self.chat_to([c], "CHAT_MSG_WHISPER", text.encode("utf-8"), raw.encode("utf-8"), opts)
 
     def bounce(self, c, target, op):
         self.bounced.append({"from": c.name, "target": target, "op": op, "bare": " " not in (target or "") and "-" not in (target or ""),
@@ -705,9 +781,19 @@ class Sim:
             text = "%s receives loot: %s." % (c.name, link)
             self.chat_to([x for x in self.group_clients() if x is not c], "CHAT_MSG_LOOT", text, c.name)
         elif kind == "invite":
-            self.invites.append({"from": c.name, "target": u8(r.target), "onPurpose": self.bare_on_purpose})
+            target = u8(r.target) or ""
+            inv = {"from": c.name, "target": target, "onPurpose": self.bare_on_purpose}
+            self.invites.append(inv)
+            # a pug only on their exact full name, and a wrong surname finds nobody; for guildies
             # nobody's proven whether invites need the full name, so the sim takes either
-            t = self.by_name.get(re.split(r"[ -]", u8(r.target) or "")[0])
+            if target in self.pugs or self.wrong_surname(target):
+                if target in self.pugs and self.pugs[target].get("online", True):
+                    inv["pug"] = True
+                else:
+                    inv["bounced"] = True
+                    self.chat_to([c], "CHAT_MSG_SYSTEM", u8(c.G.ERR_BAD_PLAYER_NAME_S) % target, "")
+                return
+            t = self.by_name.get(re.split(r"[ -]", target)[0])
             if t and t.online:
                 t.pending.append(("call", (lambda t=t, n=c.name: t.fire("PARTY_INVITE_REQUEST", n, False, False, False, False, False, None, False, None),)))
         elif kind == "convert":
@@ -770,6 +856,8 @@ class Sim:
                 c.harness_error("SetGroup: %s" % u8(str(e)))
 
     def set_group(self, kind, names, leader, assists=(), subgroups=None):
+        """names: first names for clients and guildies, full "First Surname" for pugs (add_pug); the
+        leader and assists are named the same way. A member's name is how set_member finds them."""
         members = []
         for i, n in enumerate(names):
             w = self.world[n]
@@ -777,10 +865,16 @@ class Sim:
             role = {"WARRIOR": "TANK", "PRIEST": "HEALER", "PALADIN": "HEALER", "DRUID": "HEALER", "SHAMAN": "HEALER"}.get(w["class"], "DAMAGER")
             if n == "Spencer":
                 role = "TANK"
-            members.append({"name": n, "realm": w["realm"], "subgroup": sg,
-                            "rank": 2 if n == leader else (1 if n in assists else 0),
-                            "combatRole": role, "role": "MAINTANK" if n == leader and w["class"] == "WARRIOR" else None,
-                            "isML": False, "online": True, "dead": False, "zone": None, "level": w["level"]})
+            m = {"name": n, "realm": w["realm"], "subgroup": sg,
+                 "rank": 2 if n == leader else (1 if n in assists else 0),
+                 "combatRole": role, "role": "MAINTANK" if n == leader and w["class"] == "WARRIOR" else None,
+                 "isML": False, "online": True, "dead": False, "zone": None, "level": w["level"]}
+            if n in self.pugs:
+                # the clients split the full name; the rest is for one that somehow doesn't know them
+                m.update({"surname": w["surname"], "class": w["class"], "race": w["race"], "guid": w["guid"]})
+                if w.get("guildName"):
+                    m["guildName"] = w["guildName"]
+            members.append(m)
         self.group = {"kind": kind, "category": 1, "members": members}
         self.push_group()
 
@@ -789,6 +883,8 @@ class Sim:
         self.push_group()
 
     def set_member(self, name, **kw):
+        """Changes a group member on every client: dead=True, online=False, far=True (out of range: no
+        guild through GetGuildInfo or UnitIsInMyGuild), ... name as set_group took it."""
         if not self.group:
             return
         for m in self.group["members"]:
@@ -799,11 +895,13 @@ class Sim:
                 c.Game.SetMemberState(name, k, v)
 
     # --- login -------------------------------------------------------------------
-    def login(self, c):
+    def login(self, c, ui_reload=False):
+        """Logs c in. ui_reload=True is a /reload instead: PLAYER_ENTERING_WORLD says (false, true)."""
         c.online = True
         c.set_scenario("boot")
+        enter = (False, True) if ui_reload else (True, False)
         for ev, args in (("ADDON_LOADED", (ADDON,)), ("SPELLS_CHANGED", ()), ("PLAYER_LOGIN", ()),
-                         ("PLAYER_ENTERING_WORLD", (True, False)), ("ZONE_CHANGED_NEW_AREA", ()), ("BAG_UPDATE_DELAYED", ())):
+                         ("PLAYER_ENTERING_WORLD", enter), ("ZONE_CHANGED_NEW_AREA", ()), ("BAG_UPDATE_DELAYED", ())):
             c.fire(ev, *args)
 
         def roster():
@@ -3028,7 +3126,717 @@ def scenario_wanted(res, render_dir):
     for c in sim.clients:
         rep = collect_client_report(c)
         check("no Lua errors on " + c.name, not rep["errors"] and not rep["addonErrors"], rep["errors"] + rep["addonErrors"])
+
+    # --- put up by hand, on clients of their own -----------------------------------------------
+    psim = wanted_putup(res, check, render_dir)
     sc["time"] = round(time.time() - t0, 1)
+    return [sim, psim] if psim else [sim]
+
+
+def old_addon_copy(tag):
+    """The addon as it was released at `tag`, from git (read only: `git archive`), in a fresh temp
+    folder -> (folder, None), or (None, why) when git or the tag isn't there."""
+    try:
+        out = subprocess.run(["git", "-C", ROOT, "archive", "--format=tar", tag, ADDON], capture_output=True, timeout=60)
+    except Exception as e:
+        return None, "git didn't run: %s" % e
+    if out.returncode != 0:
+        return None, "git archive %s: %s" % (tag, out.stderr.decode("utf-8", "replace").strip()[:200])
+    import tarfile
+    dest = tempfile.mkdtemp(prefix="gf-harness-%s-" % tag)
+    with tarfile.open(fileobj=io.BytesIO(out.stdout)) as tf:
+        for m in tf.getmembers():
+            # git's own archive of this repo, but still: nothing outside the folder
+            if m.name.startswith("/") or ".." in m.name.split("/") or not (m.isfile() or m.isdir()):
+                continue
+            try:
+                tf.extract(m, dest, filter="data")
+            except TypeError:
+                tf.extract(m, dest)
+    return os.path.join(dest, ADDON), None
+
+
+def swap_in_old_client(sim, idx, addon_dir):
+    """Rebuilds sim.clients[idx] (before it logs in) running another copy of the addon, such as the
+    last release: the same character, world and guild, just older code."""
+    global ADDON_DIR, _MEDIA
+    saved, saved_media = ADDON_DIR, _MEDIA
+    try:
+        ADDON_DIR, _MEDIA = addon_dir, None
+        toc_files, toc_meta = read_toc()
+        spells, items = scan_buff_data()
+        defs, world, members = build_world(len(sim.clients))
+        d = defs[idx]
+        seed = (zlib.crc32(d["name"].encode()) & 0x7fffffff) or 1
+        c = Client(sim, d, world, members, toc_files, toc_meta, load_font_metrics(), spells, items, seed)
+    finally:
+        ADDON_DIR, _MEDIA = saved, saved_media
+    sim.clients[idx] = c
+    sim.by_name[c.name] = c
+    return c
+
+
+def wanted_putup(res, check, render_dir):
+    """Most Wanted's "Put someone up" (N:PutUp, the form, /gf wanted add), on four fresh clients:
+    Spencer (GM), Bazza (officer), Shazza (member), and Kev running the released v1.4.1, to prove an old
+    copy takes a hand-made poster and shows it. Check names start with "put-up"."""
+    L = to_lua
+    sim = Sim(4, "wanted-putup")
+    spencer, bazza, shazza = sim.clients[:3]
+    old_dir, why_not = old_addon_copy("v1.4.1")
+    kev = None
+    if old_dir:
+        try:
+            kev = swap_in_old_client(sim, 3, old_dir)
+        finally:
+            shutil.rmtree(os.path.dirname(old_dir), ignore_errors=True)
+    else:
+        res.scenario("wanted")["notes"].append("put-up: no v1.4.1 client (%s)" % why_not)
+    new = [spencer, bazza, shazza]
+    for c in sim.clients:
+        c.set_scenario("wanted-putup")
+        sim.login(c)
+    sim.advance(60)
+    for c in sim.clients:
+        c.set_scenario("wanted-putup")
+        c.lua("Greenfields.db.settings.wantedAsk = false")
+    scene_dir = None
+    if render_dir:
+        scene_dir = os.path.join(render_dir, "scenes")
+        os.makedirs(scene_dir, exist_ok=True)
+    mine = spencer.eval_json("UnitFactionGroup('player')")
+    enemy = "Horde" if mine == "Alliance" else "Alliance"
+    W = "Greenfields.Nemesis:PutUpWindow()"
+
+    def stranger(name, **kw):
+        rec = {"name": name, "race": "NightElf", "class": "ROGUE", "faction": enemy, "level": 60, "sex": 2,
+               "guid": "Player-1-0C33%04X" % (sum(map(ord, name)) % 65536), "guildName": "Darnassus Neighbourhood Watch"}
+        rec.update(kw)
+        return rec
+
+    def put(c, token, rec):
+        c.Game.SetUnit(token, c.rt.execute("return " + L(rec)) if isinstance(rec, dict) else rec)
+
+    def guid(c):
+        return c.MOCK.world.byName[c.name].guid
+
+    def putup(c, info):
+        return c.eval_json("(function() local ok, why = Greenfields.Nemesis:PutUp(%s) return {ok and true or false, why or false} end)()" % L(info))
+
+    def get(c, name, expr):
+        return c.eval_json("(function() local N = Greenfields.Nemesis local p = N:Get(%s) if not p then return nil end return %s end)()"
+                           % (L(name), expr))
+
+    def status(c, name):
+        return get(c, name, "p.status") or "none"
+
+    def everywhere(name, expr, clients=None):
+        return [get(c, name, expr) for c in (clients or new)]
+
+    def hunter(c, key):
+        return c.eval_json("(function() local h = Greenfields.Nemesis:HunterOf(%s) return h and {h.points, h.claims, h.revenge} or {0, 0, 0} end)()" % L(key))
+
+    def obj(c, expr):
+        return c.rt.eval("function() return %s end" % expr)()
+
+    def strip(s):
+        return re.sub(r"\|c[0-9a-fA-F]{8}|\|r", "", str(s or ""))
+
+    def tip_lines(c):
+        v = c.eval_json("(function() local o = {} if not GameTooltip:IsShown() then return o end for i = 1, GameTooltip:NumLines() do "
+                        "local l = _G['GameTooltipTextLeft' .. i] o[#o + 1] = (l and l:GetText()) or '' end return o end)()")
+        return [strip(x) for x in (v if isinstance(v, list) else [])]
+
+    def hover(c, expr):
+        o = obj(c, expr)
+        c.Game.CursorTo(o)
+        c.MOCK.UserEnter(o)
+        return tip_lines(c)
+
+    def unhover(c, expr):
+        c.MOCK.UserLeave(obj(c, expr))
+        c.lua("GameTooltip:Hide()")
+
+    def click(c, expr, button="LeftButton"):
+        return c.MOCK.UserClick(obj(c, expr), button)
+
+    def menu_rows(c):
+        v = c.eval_json("(function() local o = {} if not (GreenfieldsMenu and GreenfieldsMenu:IsShown()) then return o end "
+                        "for _, r in ipairs(GreenfieldsMenu.rows) do if r:IsShown() then o[#o + 1] = r.text:GetText() or '' end end return o end)()")
+        return [strip(x) for x in (v if isinstance(v, list) else [])]
+
+    def wanted_feed(c, enemy_name):
+        return c.eval_json("(function() local n = 0 for _, e in ipairs(Greenfields.Feed:Recent(200)) do "
+                           "if e.kind == 'wanted' and e.text:find(%s, 1, true) then n = n + 1 end end return n end)()" % L(enemy_name))
+
+    def is_hood(c, name):
+        return c.eval_json("(function() local N, A = Greenfields.Nemesis, Greenfields.WantedArt local p = N:Get(%s) if not p then return nil end "
+                           "local tex, l, r, t, b = N:Mug(p) for _, k in ipairs({'unknown_m', 'unknown_f', 'unknown_mask', 'unknown_sack'}) do "
+                           "local m = A.mugs[k] if m and A.sheets[m[1]] == tex and m[2] == l and m[3] == r and m[4] == t and m[5] == b then return true end end "
+                           "return false end)()" % L(name))
+
+    def kill_guildie(victim, rec, slot="nameplate20"):
+        put(victim, slot, dict(rec, targets=victim.name))
+        sim.advance(1)
+        victim.Game.Die()
+        sim.advance(5)
+        victim.Game.Release()
+        victim.Game.Resurrect()
+        put(victim, slot, None)
+        sim.advance(10)
+
+    def drop(hunter_c, rec, slot="nameplate21"):
+        put(hunter_c, slot, rec)
+        sim.advance(1)
+        hunter_c.fire("PARTY_KILL", guid(hunter_c), rec["guid"])
+        sim.advance(10)
+        put(hunter_c, slot, None)
+        sim.advance(1)
+
+    def render(c, label, crop=MAIN_FRAME):
+        if not scene_dir:
+            return
+        sp = os.path.join(scene_dir, label + ".json")
+        queue_render(res, c, export_scene(c, sp), sp, os.path.join(render_dir, label + ".png"), crop_frame=crop)
+
+    for c in new:
+        c.lua("Greenfields._hPut = {} Greenfields:On('GF_WANTED_PUTUP', function(e, id) "
+              "table.insert(Greenfields._hPut, { name = e and e.name, bounty = e and e.bounty, id = id }) end)")
+
+    # --- the points rule and the doc check, on their own ----------------------------------------------
+    pts = spencer.eval_json("{Greenfields.Nemesis.PointsFor({ {m = 1, v = 'Spencer'}, {m = 1, v = 'Bazza'} })}")
+    check("put-up points: two put-ups are 2, no spread, no dog act", pts == [2, 0, 0], pts)
+    pts = spencer.eval_json("{Greenfields.Nemesis.PointsFor({ {v = 'Kev', l = 60, vl = 45}, {m = 1, v = 'Trish'} })}")
+    check("put-up points: a put-up beside a dog act adds its 1 and nothing else", pts == [3, 1, 1], pts)
+    V = "Greenfields.Store.defs.wanted.validate"
+    base = {"k": "d", "m": 1, "v": "Spencer", "e": "Randy", "t": 1796814000, "w": "Being Alliance"}
+    cases = [("ok", base, True), ("m = 2", dict(base, m=2), False), ("with vl", dict(base, vl=60), False),
+             ("with a", dict(base, a=1), False), ("| in w", dict(base, w="a|cffb"), False),
+             ("w 81 bytes", dict(base, w="x" * 81), False), ("w 80 bytes", dict(base, w="x" * 80), True),
+             ("w a number", dict(base, w=5), False), ("full look", dict(base, r="gnome", rn="Gnome", c="MAGE", s=3, l=60, g="Ironforge Pub"), True)]
+    got = {n: spencer.eval_json("%s('Spencer:m:1796814000:Randy', %s)" % (V, L(d))) for n, d, _ in cases}
+    check("put-up doc: the new check takes the shape and turns away bad ones", all(bool(got[n]) == want for n, _, want in cases), got)
+
+    # --- CleanName --------------------------------------------------------------------------------------
+    cn = {t: spencer.eval_json("Greenfields.Nemesis:CleanName(%s)" % L(t)) for t in
+          ["  randy mcgee ", "RANDY", "Randy-Yojamba", "zOë", "Ñandú", "", "a", "x|y", "a:b", "   ", "-Randy"]}
+    check("put-up CleanName: first word, a capital, the rest small",
+          cn["  randy mcgee "] == "Randy" and cn["RANDY"] == "Randy" and cn["Randy-Yojamba"] == "Randy", cn)
+    check("put-up CleanName: UTF-8 left as typed", cn["zOë"] == "Zoë" and cn["Ñandú"] == "Ñandú", cn)
+    check("put-up CleanName: junk refused", all(cn[t] is None for t in ["", "a", "x|y", "a:b", "   ", "-Randy"]), cn)
+    cw = [spencer.eval_json("Greenfields.Nemesis.CutWhy(%s)" % L(t)) for t in ["x" * 70, "é" * 50, "  a|b  ", "  |  ", "Oké" * 30]]
+    check("put-up wanted-for: 60 letters, never past 80 bytes or mid-letter, no |, blank is nil",
+          cw[0] == "x" * 60 and cw[1] == "é" * 40 and cw[2] == "ab" and cw[3] is None and cw[4] == ("Oké" * 30)[:60]
+          and len(cw[4].encode("utf-8")) <= 80, cw)
+    # review fixes: accented and Cyrillic names cased the way the game writes them, and no punctuation
+    cn2 = {t: spencer.eval_json("Greenfields.Nemesis:CleanName(%s)" % L(t)) for t in
+           ["émile", "ÉMILE", "ålvar", "иван", "ИВАН", "Randy,", "Randy.", "randy!", "Randy's", "12", "R2d2",
+            "Thirteenchars", "Twelvecharsx", "Ra\U0001F600", "Bo@b", "àlvaro"]}
+    check("put-up CleanName: accented and Cyrillic letters get a capital, then small",
+          cn2["émile"] == "Émile" and cn2["ÉMILE"] == "Émile" and cn2["ålvar"] == "Ålvar" and cn2["иван"] == "Иван"
+          and cn2["ИВАН"] == "Иван" and cn2["àlvaro"] == "Àlvaro", cn2)
+    check("put-up CleanName: punctuation after the name drops off, anything else that isn't a letter is refused",
+          cn2["Randy,"] == "Randy" and cn2["Randy."] == "Randy" and cn2["randy!"] == "Randy"
+          and all(cn2[t] is None for t in ["Randy's", "12", "R2d2", "Thirteenchars", "Ra\U0001F600", "Bo@b"])
+          and cn2["Twelvecharsx"] == "Twelvecharsx", cn2)
+    cw2 = [spencer.eval_json("Greenfields.Nemesis.CutWhy(%s)" % L(t)) for t in ["Being Alliance.", "Ganked me!", "Why?", "Rude,,", "Ok..."]]
+    st = [spencer.eval_json("Greenfields.Nemesis.Sentence(%s)" % L(t)) for t in ["Being Alliance", "Ganked me!", "Why?"]]
+    check("put-up wanted-for: a trailing full stop or comma comes off, ! and ? stay; Sentence adds a stop only when it's needed",
+          cw2 == ["Being Alliance", "Ganked me!", "Why?", "Rude", "Ok"] and st == ["Being Alliance.", "Ganked me!", "Why?"], [cw2, st])
+
+    # --- Spencer puts Randy up by name: the poster's on every client ------------------------------------
+    nem0 = [c.eval_json("(function() local p, n = Greenfields.Nemesis:NemesisOf(%s) return {p and p.name or false, n or 0} end)()" % L(c.name)) for c in new]
+    r = putup(spencer, {"name": "  randy mcgee ", "why": "  Being Alliance|  "})
+    check("put-up: PutUp says yes", isinstance(r, list) and r and r[0] is True, r)
+    sim.advance(10)
+    fired = spencer.eval_json("Greenfields._hPut")
+    check("put-up: GF_WANTED_PUTUP fires once, with the entry and the id",
+          isinstance(fired, list) and len(fired) == 1 and fired[0].get("name") == "Randy" and str(fired[0].get("id", "")).startswith("Spencer:m:")
+          and str(fired[0].get("id", "")).endswith(":Randy"), fired)
+    rid = fired[0]["id"] if fired else None
+    doc = spencer.eval_json("Greenfields.Store:Get('wanted', %s)" % L(rid))
+    check("put-up doc: death-shaped, m = 1, the reason cleaned, no vl/a/z",
+          isinstance(doc, dict) and doc.get("k") == "d" and doc.get("m") == 1 and doc.get("v") == "Spencer" and doc.get("e") == "Randy"
+          and doc.get("w") == "Being Alliance" and not any(k in doc for k in ("vl", "a", "z")), doc)
+    shape = everywhere("Randy", "{p.status, p.bounty, p.priors, p.byHand, #p.putUps, p.putUps[1] and p.putUps[1].by, "
+                                "p.putUps[1] and p.putUps[1].w, next(p.victims) == nil, p.lastVictim == nil, p.seen == nil}")
+    check("put-up: on every client, wanted for 1, no priors, by hand, nobody a victim, not a sighting",
+          shape == [["wanted", 1, 0, True, 1, "Spencer", "Being Alliance", True, True, True]] * 3, shape)
+    nem1 = [c.eval_json("(function() local p, n = Greenfields.Nemesis:NemesisOf(%s) return {p and p.name or false, n or 0} end)()" % L(c.name)) for c in new]
+    check("put-up: nobody's nemesis changes", nem0 == nem1, [nem0, nem1])
+    fl = [wanted_feed(c, "Randy") for c in new]
+    check("put-up: one line on the Watch, on every client", fl == [1, 1, 1], fl)
+    txt = spencer.eval_json("(function() for _, e in ipairs(Greenfields.Feed:Recent(50)) do if e.kind == 'wanted' and e.text:find('Randy', 1, true) then return e.text end end end)()")
+    check("put-up: the line gives the reason", "Being Alliance" in strip(txt), txt)
+    check("put-up: CleanName now spells a known name the board's way", spencer.eval_json("Greenfields.Nemesis:CleanName('rAnDy')") == "Randy")
+
+    # --- the released v1.4.1 copy takes it and shows the poster ----------------------------------------
+    if kev:
+        old = kev.eval_json("(function() local d = Greenfields.Store:Get('wanted', %s) if not d then return nil end "
+                            "return {Greenfields.Store.defs.wanted.validate(%s, d) and true or false, Greenfields.Nemesis:Get('Randy') and Greenfields.Nemesis:Get('Randy').status, "
+                            "Greenfields.Nemesis:Get('Randy') and Greenfields.Nemesis:Get('Randy').bounty} end)()" % (L(rid), L(rid)))
+        check("put-up old client: v1.4.1 holds the doc, its check passes it, and the poster's up", old == [True, "wanted", 1], old)
+        oldv = kev.eval_json("%s('Spencer:m:1796814000:Randy', %s)" % (V, L(dict(base, r="gnome", rn="Gnome", c="MAGE", s=3, l=60, g="Ironforge Pub"))))
+        check("put-up old client: v1.4.1's check takes the full shape too", oldv is True, oldv)
+        oldvic = kev.eval_json("Greenfields.Nemesis:Get('Randy').victims['Spencer']")
+        check("put-up old client: counts it as the adder done over (the documented quirk)", oldvic == 1, oldvic)
+        kev.lua("Greenfields.UI:OpenMain('wanted')")
+        sim.advance(1)
+        shown = kev.eval_json("(function() local pg = Greenfields.Nemesis.page return pg and pg.hero and pg.hero:IsShown() and pg.hero.entry and pg.hero.entry.name end)()")
+        check("put-up old client: its page shows Randy's poster", shown == "Randy", shown)
+        render(kev, "putup-old-client")
+        kev.lua("Greenfields.UI:HideMain()")
+
+    # --- refusals ---------------------------------------------------------------------------------------
+    ref = {n: putup(spencer, info) for n, info in [
+        ("noname", {"name": ""}), ("noname-missing", {}), ("guildie", {"name": "davo"}), ("guildie-online", {"name": "Bazza"}),
+        ("self", {"name": "SPENCER"}), ("already", {"name": "randy"})]}
+    check("put-up refused: noname", ref["noname"] == [False, "noname"] and ref["noname-missing"] == [False, "noname"], ref)
+    check("put-up refused: a guildie", ref["guildie"] == [False, "guildie"] and ref["guildie-online"] == [False, "guildie"], ref)
+    check("put-up refused: yourself", ref["self"] == [False, "self"], ref)
+    check("put-up refused: already up", ref["already"] == [False, "already"], ref)
+    r1 = putup(spencer, {"name": "Dailyman"})
+    sim.epoch += 1000          # past the 15 minutes a wrong pick can be fixed in
+    sim.advance(2)
+    menu_late = spencer.eval_json("Greenfields.Nemesis:CanRedo('Dailyman')")
+    down = spencer.eval_json("Greenfields.Nemesis:TakeDown('Dailyman')")
+    sim.advance(2)
+    r2 = putup(spencer, {"name": "Dailyman"})
+    check("put-up refused: taken down after 15 minutes and straight back up is daily",
+          r1 == [True, False] and menu_late is False and down == 1 and r2 == [False, "daily"], [r1, menu_late, down, r2])
+    # a wrong pick, taken down inside 15 minutes, goes straight back up (Bazza: Spencer's day count is busy)
+    o1 = putup(bazza, {"name": "Oopsie", "race": "Human", "class": "WARRIOR", "why": "Typo in the reasn"})
+    sim.advance(2)
+    redo = bazza.eval_json("Greenfields.Nemesis:CanRedo('Oopsie')")
+    od = bazza.eval_json("Greenfields.Nemesis:TakeDown('Oopsie')")
+    sim.advance(2)
+    o2 = putup(bazza, {"name": "Oopsie", "race": "Dwarf", "class": "HUNTER", "why": "Typo in the reason"})
+    sim.advance(5)
+    oo = get(shazza, "Oopsie", "{p.status, p.race, p.class, p.putUps[1] and p.putUps[1].w}")
+    check("put-up redo: taken down inside 15 minutes, a wrong pick goes straight back up, fixed",
+          o1[:1] == [True] and redo is True and od == 1 and o2[:1] == [True] and oo == ["wanted", "dwarf", "HUNTER", "Typo in the reason"],
+          [o1, redo, od, o2, oo])
+    bazza.eval_json("Greenfields.Nemesis:TakeDown('Oopsie')")
+    # not ready: no guild yet, or no roster yet (a guildie's name would get through)
+    nr1 = spencer.eval_json("(function() local GF = Greenfields local g = GF.guildReady GF.guildReady = nil "
+                            "local ok, why = GF.Nemesis:PutUp({ name = 'Notyet' }) GF.guildReady = g return {ok and true or false, why or false} end)()")
+    nr2 = spencer.eval_json("(function() local R = Greenfields.Roster local c = R.Count R.Count = function() return 0 end "
+                            "local ok, why = Greenfields.Nemesis:PutUp({ name = 'Notyet' }) R.Count = c return {ok and true or false, why or false} end)()")
+    check("put-up refused: before the guild or the roster's in, it's not ready", nr1 == [False, "notready"] and nr2 == [False, "notready"], [nr1, nr2])
+    # twenty a day on one account, taken down or not
+    dc = spencer.eval_json("(function() local l = Greenfields.DB:Local('Nemesis') local old = l.putLog local t = GetServerTime() "
+                           "l.putLog = {} for i = 1, 20 do l.putLog[i] = t - i end local ok, why = Greenfields.Nemesis:PutUp({ name = 'Spammer' }) "
+                           "l.putLog = old return {ok and true or false, why or false} end)()")
+    check("put-up refused: twenty put up in a day is the cap, taken down or not", dc == [False, "cap"], dc)
+    caps = [putup(spencer, {"name": "Cap" + chr(ord("a") + i) + "per"})[0] for i in range(9)]
+    eleventh = putup(spencer, {"name": "Overcap"})
+    check("put-up refused: the 11th open poster is the cap", caps == [True] * 9 and eleventh == [False, "cap"], [caps, eleventh])
+    downs = [spencer.eval_json("Greenfields.Nemesis:TakeDown(%s)" % L("Cap" + chr(ord("a") + i) + "per")) for i in range(9)]
+    sim.advance(5)
+    check("put-up: TakeDown clears them again", downs == [1] * 9, downs)
+    spencer.lua("Greenfields.Nemesis:Snooze(3600)")
+    snoozy = putup(spencer, {"name": "Snoozy"})
+    spencer.lua("Greenfields.Nemesis:Snooze(0)")
+    check("put-up: snooze doesn't stop it (it's on purpose)", snoozy[:1] == [True], snoozy)
+    shazza.Game.EnterInstance(shazza.rt.execute("return " + L({"name": "Warsong Gulch", "type": "pvp", "maxPlayers": 10, "instanceID": 489})))
+    sim.advance(1)
+    bg = putup(shazza, {"name": "Flagger"})
+    shazza.Game.LeaveInstance()
+    sim.advance(1)
+    check("put-up: nor does a battleground", bg[:1] == [True], bg)
+
+    # --- two guildies put the same face up: 2, no spread bonus -----------------------------------------
+    a = putup(bazza, {"name": "Twofold", "race": "Dwarf", "class": "HUNTER", "sex": 3})
+    b = putup(shazza, {"name": "twofold", "why": "Looked at me funny"})
+    sim.advance(10)
+    two = everywhere("Twofold", "{p.bounty, p.spread, #p.putUps, p.byHand, p.priors}")
+    check("put-up: two guildies on one face is 2 points, no spread bonus", a[:1] == [True] and b[:1] == [True] and two == [[2, 0, 2, True, 0]] * 3, [a, b, two])
+    tf = strip(spencer.eval_json("(function() for _, e in ipairs(Greenfields.Feed:Recent(50)) do if e.kind == 'wanted' and e.text:find('Twofold', 1, true) "
+                                 "and e.text:find('Shazza', 1, true) then return e.text end end end)()"))
+    check("put-up: a second guildie putting up the same face isn't 'new' on the Watch",
+          tf and "New face" not in tf and "just went up" not in tf and "on the poles. " not in tf, tf)
+    look = get(spencer, "Twofold", "{p.race, p.class, p.sex}")
+    check("put-up: a put-up's look counts as a look at them", look == ["dwarf", "HUNTER", 3], look)
+
+    # --- a put-up plus a real death: the body's points + 1; the adder dropping them isn't revenge --------
+    gore = stranger("Gorehowl", race="Human", **{"class": "WARRIOR"})
+    putup(shazza, {"name": "Gorehowl"})
+    sim.advance(2)
+    kill_guildie(bazza, gore)
+    mixed = everywhere("Gorehowl", "{p.bounty, p.priors, p.bodies, #p.putUps, p.byHand, p.victims['Bazza'] or 0, p.lastVictim}")
+    check("put-up + a body: 1 for the body + 1 for the put-up, one prior, Bazza the victim",
+          mixed == [[2, 1, 1, 1, False, 1, "Bazza"]] * 3, mixed)
+    h0 = hunter(spencer, "Shazza")
+    drop(shazza, gore)
+    h1 = hunter(spencer, "Shazza")
+    check("put-up + a body: the adder collects the lot, and it isn't revenge",
+          [h1[0] - h0[0], h1[1] - h0[1], h1[2] - h0[2]] == [2, 1, 0] and status(bazza, "Gorehowl") == "dealt", [h0, h1, status(bazza, "Gorehowl")])
+    skull = stranger("Skullsplit", race="Gnome", **{"class": "WARLOCK"})
+    putup(bazza, {"name": "Skullsplit"})
+    sim.advance(2)
+    kill_guildie(bazza, skull)
+    h0 = hunter(spencer, "Bazza")
+    drop(bazza, skull)
+    h1 = hunter(spencer, "Bazza")
+    check("put-up + a body: the victim collecting is revenge (2 + 1)", [h1[0] - h0[0], h1[2] - h0[2]] == [3, 1], [h0, h1])
+    # an alt is the same person: Bazza made Spencer's alt for a moment, on Spencer's copy
+    alt = spencer.eval_json("(function() local GF = Greenfields local R = GF.Roster local mo = R.MainOf "
+                            "R.MainOf = function(self, k) if k == 'Bazza' then return 'Spencer' end return mo(self, k) end GF.Nemesis:Invalidate() "
+                            "local function try(n) local ok, why = GF.Nemesis:PutUp({ name = n }) return {ok and true or false, why or false} end "
+                            "local out = { try('Twofold'), try('Skullsplit') } R.MainOf = mo GF.Nemesis:Invalidate() return out end)()")
+    check("put-up: an alt can't stack another poster on top of their main's (already, daily)",
+          alt == [[False, "already"], [False, "daily"]], alt)
+    # a face put up by hand doing someone over for real makes the Watch (it's their first body)
+    putup(bazza, {"name": "Quietone", "why": "Being Alliance"})
+    sim.advance(5)
+    quiet = stranger("Quietone", race="Gnome", **{"class": "MAGE"})
+    kill_guildie(shazza, quiet)
+    qf = [wanted_feed(c, "Quietone") for c in new]
+    qt = strip(bazza.eval_json("(function() for _, e in ipairs(Greenfields.Feed:Recent(50)) do if e.kind == 'wanted' and e.text:find('Quietone', 1, true) "
+                               "and e.text:find('Shazza', 1, true) then return e.text end end end)()"))
+    check("put-up then a body: their first real kill makes the Watch, in its own words",
+          qf == [2, 2, 2] and qt and "New face" not in qt and "Quietone" in qt, [qf, qt])
+    # "Ganked me!" doesn't come out "Ganked me!." anywhere
+    putup(shazza, {"name": "Shouty", "why": "Ganked me at the Crossroads!"})
+    sim.advance(5)
+    sh = strip(bazza.eval_json("(function() for _, e in ipairs(Greenfields.Feed:Recent(50)) do if e.kind == 'wanted' and e.text:find('Shouty', 1, true) "
+                               "then return e.text end end end)()"))
+    check("put-up wanted-for: no doubled punctuation on the Watch", sh and "Crossroads!" in sh and "!." not in sh and ".." not in sh, sh)
+
+    # --- a guildie's killing blow collects a put-up --------------------------------------------------------
+    randy = stranger("Randy", race="Human", **{"class": "ROGUE"})
+    h0 = hunter(shazza, "Bazza")
+    drop(bazza, randy)
+    h1 = hunter(shazza, "Bazza")
+    coll = everywhere("Randy", "{p.status, p.lastClaim and p.lastClaim.by, p.lastClaim and p.lastClaim.points, #p.putUps}")
+    check("put-up collected: Bazza's killing blow takes the 1, the poster's stamped everywhere",
+          [h1[0] - h0[0], h1[1] - h0[1]] == [1, 1] and coll == [["dealt", "Bazza", 1, 0]] * 3, [h0, h1, coll])
+    again = putup(spencer, {"name": "Randy"})
+    check("put-up collected: the adder can't put them straight back up (daily)", again == [False, "daily"], again)
+
+    # --- take down, tear down, and who can't ---------------------------------------------------------------
+    putup(spencer, {"name": "Downer"})
+    sim.advance(10)
+    did = shazza.eval_json("Greenfields.Nemesis:TakeDown('Downer')")
+    did_id = spencer.eval_json("(function() local p = Greenfields.Nemesis:Get('Downer') return p and p.putUps[1] and p.putUps[1].id end)()")
+    forced = shazza.eval_json("{Greenfields.Store:Delete('wanted', %s)}" % L(did_id))
+    sim.advance(10)
+    check("put-up take down: someone else's TakeDown does nothing", did == 0 and status(bazza, "Downer") == "wanted", [did, status(bazza, "Downer")])
+    check("put-up take down: a member can't delete someone else's poster", forced[:1] == [False] and status(spencer, "Downer") == "wanted", forced)
+    did = spencer.eval_json("Greenfields.Nemesis:TakeDown('Downer')")
+    sim.advance(10)
+    gone = [status(c, "Downer") for c in sim.clients]
+    check("put-up take down: the adder's TakeDown takes it down everywhere (v1.4.1 too)", did == 1 and gone == ["none"] * len(sim.clients), [did, gone])
+    putup(shazza, {"name": "Tearaway"})
+    sim.advance(10)
+    torn = bazza.eval_json("Greenfields.Nemesis:TearDown('Tearaway')")
+    sim.advance(10)
+    gone = [status(c, "Tearaway") for c in sim.clients]
+    check("put-up tear down: an officer's TearDown takes put-ups too", torn == 1 and gone == ["none"] * len(sim.clients), [torn, gone])
+
+    # --- the face: up by name only (a hood), then the adder gets a look at them ----------------------------
+    putup(spencer, {"name": "Facelessone"})
+    sim.advance(10)
+    hood = [is_hood(c, "Facelessone") for c in new]
+    fid = spencer.eval_json("(function() local p = Greenfields.Nemesis:Get('Facelessone') return p and p.putUps[1].id end)()")
+    rev0 = spencer.eval_json("Greenfields.Store:Rec('wanted', %s).r" % L(fid))
+    t0doc = spencer.eval_json("Greenfields.Store:Get('wanted', %s).t" % L(fid))
+    put(bazza, "target", stranger("Facelessone", race="Gnome", sex=3, **{"class": "MAGE"}))   # not the adder: no rewrite
+    sim.advance(3)
+    put(bazza, "target", None)
+    sim.advance(5)
+    check("put-up face: no face is a hood, and someone else's look doesn't touch my doc",
+          hood == [True] * 3 and spencer.eval_json("Greenfields.Store:Rec('wanted', %s).r" % L(fid)) == rev0, [hood, rev0])
+    put(spencer, "target", stranger("Facelessone", race="Gnome", sex=3, level=58, **{"class": "MAGE"}))
+    sim.advance(10)
+    faced = [c.eval_json("(function() local d = Greenfields.Store:Get('wanted', %s) return d and {d.r, d.c, d.s, d.l, d.t, d.m} end)()" % L(fid)) for c in new]
+    check("put-up face: the adder's look fills the doc in, same id, same time, everywhere",
+          faced == [["gnome", "MAGE", 3, 58, t0doc, 1]] * 3, faced)
+    check("put-up face: the mugshot isn't a hood any more", [is_hood(c, "Facelessone") for c in new] == [False] * 3)
+    rev1 = spencer.eval_json("Greenfields.Store:Rec('wanted', %s).r" % L(fid))
+    put(spencer, "target", None)
+    sim.advance(2)
+    put(spencer, "target", stranger("Facelessone", race="Gnome", sex=3, level=60, **{"class": "MAGE"}))
+    sim.advance(15)
+    rev2 = spencer.eval_json("Greenfields.Store:Rec('wanted', %s).r" % L(fid))
+    check("put-up face: done once, not on every look", rev1 != rev0 and rev2 == rev1, [rev0, rev1, rev2])
+    put(spencer, "target", None)
+    sim.advance(1)
+    # a wrong guess: the adder's real look beats it
+    putup(bazza, {"name": "Wrongface", "race": "Human", "class": "WARRIOR", "sex": 2})
+    sim.advance(5)
+    put(bazza, "target", stranger("Wrongface", race="Dwarf", sex=3, **{"class": "HUNTER"}))
+    sim.advance(10)
+    wf = everywhere("Wrongface", "{p.race, p.class, p.sex}")
+    check("put-up face: a wrong pick is put right by the adder's own look", wf == [["dwarf", "HUNTER", 3]] * 3, wf)
+    put(bazza, "target", None)
+    bazza.eval_json("Greenfields.Nemesis:TakeDown('Wrongface')")
+    sim.advance(1)
+
+    # --- TargetInfo ------------------------------------------------------------------------------------------
+    TI = "(function() local i, why = Greenfields.Nemesis:TargetInfo() return {i or false, why or false} end)()"
+    put(spencer, "target", stranger("Lookalike", race="Human", **{"class": "PALADIN"}))
+    sim.advance(0.5)
+    ti = spencer.eval_json(TI)
+    check("put-up TargetInfo: an enemy player, described",
+          isinstance(ti, list) and ti and isinstance(ti[0], dict) and ti[0].get("name") == "Lookalike" and ti[0].get("race") == "human"
+          and ti[0].get("class") == "PALADIN" and ti[0].get("sex") == 2 and ti[0].get("level") == 60
+          and ti[0].get("guild") == "Darnassus Neighbourhood Watch", ti)
+    spencer.Game.SetSecret("names", True)
+    hid = spencer.eval_json(TI)
+    spencer.Game.SetSecret("names", False)
+    put(spencer, "target", "Davo")
+    sim.advance(0.5)
+    fr = spencer.eval_json(TI)
+    put(spencer, "target", None)
+    sim.advance(0.5)
+    none = spencer.eval_json(TI)
+    check("put-up TargetInfo: hidden, friendly, none", [hid, fr, none] == [[False, "hidden"], [False, "notenemy"], [False, "none"]], [hid, fr, none])
+
+    # --- sightings: a put-up face seen about makes the little list --------------------------------------------
+    put(shazza, "nameplate5", stranger("Twofold", race="Dwarf", sex=3, **{"class": "HUNTER"}))
+    sim.advance(2)
+    near = shazza.eval_json("(function() local f, _, shown = Greenfields.Nemesis:NearbyFrames() if not (f and f:IsShown()) then return {} end "
+                            "local o = {} for _, e in ipairs(shown) do o[#o + 1] = e.name end return o end)()")
+    check("put-up sighting: someone wanted by hand shows on the nearby list", isinstance(near, list) and "Twofold" in near, near)
+    put(shazza, "nameplate5", None)
+    sim.advance(70)
+
+    # --- the form -------------------------------------------------------------------------------------------
+    spencer.lua("Greenfields.UI:OpenMain('wanted')")
+    sim.advance(1)
+    click(spencer, "Greenfields.Nemesis.page.putBtn")
+    sim.advance(0.5)
+    form = spencer.eval_json("(function() local f = %s return f and {f:IsShown(), f.nameBox:GetText(), f.targetBtn:IsEnabled(), f.go:IsEnabled()} end)()" % W)
+    check("put-up form: the header button opens it empty, no target, nothing to put up yet", form == [True, "", False, False], form)
+    tip = hover(spencer, W + ".targetBtn")
+    unhover(spencer, W + ".targetBtn")
+    check("put-up form: the greyed-out Use my target says why", any("Target them first" in x for x in tip), tip)
+    if scene_dir:
+        spencer.MOCK.CheckLayout()
+    render(spencer, "putup-empty", "GreenfieldsWantedPutUp")
+    # held by its top: picking a race changes the class rows, and the chips mustn't jump under the mouse
+    top0 = spencer.eval_json("(function() local f = %s local p = f:GetPoint() return {p, f:GetTop(), f:GetHeight()} end)()" % W)
+    click(spencer, "(function() for _, b in ipairs(%s.raceChips) do if b.key == 'gnome' then return b end end end)()" % W)
+    sim.advance(0.2)
+    top1 = spencer.eval_json("(function() local f = %s return {f:GetTop(), f:GetHeight()} end)()" % W)
+    click(spencer, "(function() for _, b in ipairs(%s.raceChips) do if b.key == 'none' then return b end end end)()" % W)
+    sim.advance(0.2)
+    check("put-up form: anchored by its top, so it grows down and the chips stay put",
+          isinstance(top0, list) and top0[0] == "TOP" and isinstance(top1, list) and abs((top0[1] or 0) - (top1[0] or -1)) < 0.5, [top0, top1])
+    # a target whose name's hidden greys the button; the name coming back lights it up without a re-target
+    spencer.Game.SetSecret("names", True)
+    put(spencer, "target", stranger("Lookalike", race="Human", **{"class": "PALADIN"}))
+    sim.advance(0.5)
+    hid_on = spencer.eval_json(W + ".targetBtn:IsEnabled()")
+    spencer.Game.SetSecret("names", False)
+    spencer.fire("UNIT_NAME_UPDATE", "target")
+    sim.advance(0.2)
+    back_on = spencer.eval_json(W + ".targetBtn:IsEnabled()")
+    check("put-up form: Use my target comes back when the hidden name does", hid_on is False and back_on is True, [hid_on, back_on])
+    put(spencer, "target", stranger("Lookalike", race="Human", **{"class": "PALADIN"}))
+    sim.advance(0.5)
+    on = spencer.eval_json(W + ".targetBtn:IsEnabled()")
+    click(spencer, W + ".targetBtn")
+    sim.advance(0.5)
+    filled = spencer.eval_json("(function() local f = %s local on = {} for _, list in ipairs({f.raceChips, f.classChips, f.sexChips}) do "
+                               "for _, b in ipairs(list) do if b.on then on[#on + 1] = tostring(b.key) end end end "
+                               "local shownClasses = {} for _, b in ipairs(f.classChips) do if b:IsShown() then shownClasses[#shownClasses + 1] = b.key end end "
+                               "return {f.nameBox:GetText(), f.info.race, f.info.class, f.info.sex, on, shownClasses, f.go:IsEnabled()} end)()" % W)
+    human = spencer.eval_json("Greenfields.Nemesis:PutUpClasses('human')")
+    check("put-up form: Use my target fills the name, race, class and sex",
+          on is True and isinstance(filled, list) and filled[:4] == ["Lookalike", "human", "PALADIN", 2] and filled[4] == ["human", "PALADIN", "2"]
+          and filled[6] is True, filled)
+    check("put-up form: only the classes there's a face for with that race", isinstance(filled, list) and filled[5] == list(human or []) + ["none"],
+          [filled and filled[5], human])
+    mugged = spencer.eval_json("(function() local f, A = %s, Greenfields.WantedArt local m = A.mugs.human_paladin_m "
+                               "local ulx, uly, _, lly, urx = f.mug:GetTexCoord() "
+                               "return {f.mug:GetTexture() ~= nil, math.abs(ulx - m[2]) < 1e-6 and math.abs(urx - m[3]) < 1e-6 "
+                               "and math.abs(uly - m[4]) < 1e-6 and math.abs(lly - m[5]) < 1e-6} end)()" % W)
+    mugged = mugged == [True, True]
+    check("put-up form: the preview shows their face", mugged is True, mugged)
+    type_text(sim, spencer, obj(spencer, W + ".whyBox"), "Being Alliance at the Crossroads")
+    if scene_dir:
+        spencer.MOCK.CheckLayout()
+    render(spencer, "putup-target", "GreenfieldsWantedPutUp")
+    # a refusal shows in the form, in words
+    type_text(sim, spencer, obj(spencer, W + ".nameBox"), "davo")
+    sim.advance(0.5)
+    click(spencer, W + ".go")
+    sim.advance(0.5)
+    err = spencer.eval_json("(function() local f = %s return {f:IsShown(), f.err:GetText(), f.err:IsShown()} end)()" % W)
+    check("put-up form: a refusal shows inline and the form stays", isinstance(err, list) and err[0] is True and "one of ours" in (err[1] or "") and err[2] is True, err)
+    render(spencer, "putup-refused", "GreenfieldsWantedPutUp")
+    # Escape closes it
+    spencer.MOCK.PressEscape()
+    sim.advance(0.2)
+    shut = spencer.eval_json(W + ":IsShown()")
+    if shut:
+        spencer.MOCK.PressEscape()
+        sim.advance(0.2)
+        shut = spencer.eval_json(W + ":IsShown()")
+    check("put-up form: Escape closes it", shut is False, shut)
+    main_up = spencer.eval_json("GreenfieldsMainFrame and GreenfieldsMainFrame:IsShown() and true or false")
+    check("put-up form: after a refusal the box keeps the keyboard, so Escape shuts only the form", main_up is True, main_up)
+    # opened with an enemy targeted, it starts filled in; success shuts it and shows the poster
+    click(spencer, "Greenfields.Nemesis.page.putBtn")
+    sim.advance(0.5)
+    pre = spencer.eval_json("(function() local f = %s return {f.nameBox:GetText(), f.info.race, f.info.class} end)()" % W)
+    check("put-up form: opened with an enemy targeted, it's filled in from them", pre == ["Lookalike", "human", "PALADIN"], pre)
+    type_text(sim, spencer, obj(spencer, W + ".whyBox"), "Being Alliance at the Crossroads")
+    scr0 = spencer.eval_json("(function() local s = Greenfields.Nemesis.page.scroll s:SetVerticalScroll(400) return s:GetVerticalScroll() end)()")
+    click(spencer, W + ".go")
+    sim.advance(2)
+    scr1 = spencer.eval_json("Greenfields.Nemesis.page.scroll:GetVerticalScroll()")
+    check("put-up form: success scrolls the page back to the top, where the new poster is", (scr0 or 0) > 0 and scr1 == 0, [scr0, scr1])
+    after = spencer.eval_json("(function() local pg = Greenfields.Nemesis.page return {%s:IsShown(), Greenfields.UI:CurrentPage(), pg.sel, "
+                              "pg.hero:IsShown() and pg.hero.entry and pg.hero.entry.name, pg.case.text:GetText()} end)()" % W)
+    check("put-up form: success closes it and selects the new poster",
+          isinstance(after, list) and after[:4] == [False, "wanted", "Lookalike", "Lookalike"], after)
+    case = strip(after[4] if isinstance(after, list) and len(after) > 4 else "")
+    check("put-up case file: 'Put up by Spencer: why', no 'Priors: 0'",
+          "Put up by Spencer: Being Alliance at the Crossroads" in case and "Priors: 0" not in case, case)
+    put(spencer, "target", None)
+    sim.advance(1)
+    if scene_dir:
+        spencer.MOCK.CheckLayout()
+    render(spencer, "putup-page")
+    tip = hover(spencer, "Greenfields.Nemesis.page.hero")
+    check("put-up tooltip: says who put them up and why, no 'Done over'",
+          any("Put up by Spencer: Being Alliance at the Crossroads" in x for x in tip) and not any(x.startswith("Done over") for x in tip), tip)
+    render(spencer, "putup-tooltip")
+    unhover(spencer, "Greenfields.Nemesis.page.hero")
+    # the slash: /gf wanted add [name]
+    spencer.lua("SlashCmdList.GREENFIELDS('wanted add cheeky bugger')")
+    sim.advance(0.5)
+    sl = spencer.eval_json("(function() local f = %s return {f:IsShown(), f.nameBox:GetText(), f.whyBox:HasFocus() and true or false} end)()" % W)
+    check("put-up slash: /gf wanted add <name> opens the form with the name in", sl[:2] == [True, "Cheeky"], sl)
+    check("put-up form: opened with the name in, the Wanted for box has the keyboard", sl[2:] == [True], sl)
+    spencer.lua(W + ":Hide()")
+    spencer.lua("SlashCmdList.GREENFIELDS('wanted add Randy, the dwarf that camps the Crossroads')")
+    sim.advance(0.5)
+    rc = spencer.eval_json(W + ".nameBox:GetText()")
+    check("put-up slash: punctuation after the name doesn't come with it", rc == "Randy", rc)
+    spencer.lua(W + ":Hide()")
+    # Enter in the box puts them up (here: refused), the box keeps the keyboard, Esc shuts only the form
+    spencer.lua("SlashCmdList.GREENFIELDS('wanted add davo')")
+    sim.advance(0.5)
+    spencer.MOCK.UserKey(obj(spencer, W + ".whyBox"), "ENTER")
+    sim.advance(0.2)
+    en = spencer.eval_json("(function() local f = %s return {f:IsShown(), f.err:GetText() or '', f.whyBox:HasFocus() and true or false} end)()" % W)
+    spencer.MOCK.PressEscape()
+    sim.advance(0.2)
+    esc = spencer.eval_json("{%s:IsShown(), GreenfieldsMainFrame:IsShown()}" % W)
+    check("put-up form: Enter submits from the box, a refusal keeps the keyboard there, and Esc shuts only the form",
+          isinstance(en, list) and en[0] is True and "one of ours" in en[1] and en[2] is True and esc == [False, True], [en, esc])
+    # my own poster's already up: the preview doesn't promise another point
+    spencer.lua("SlashCmdList.GREENFIELDS('wanted add Facelessone')")
+    sim.advance(0.5)
+    wt = spencer.eval_json(W + ".worth:GetText()")
+    check("put-up form: the preview says so when my poster's already up on them", "already up" in str(wt) and "makes it" not in str(wt), wt)
+    spencer.lua(W + ":Hide()")
+    put(spencer, "target", stranger("Targetman", race="Dwarf", **{"class": "PRIEST"}))
+    sim.advance(0.5)
+    spencer.lua("SlashCmdList.GREENFIELDS('wanted add')")
+    sim.advance(0.5)
+    sl = spencer.eval_json("(function() local f = %s return {f:IsShown(), f.nameBox:GetText(), f.info.race} end)()" % W)
+    check("put-up slash: /gf wanted add with no name takes the enemy target", sl == [True, "Targetman", "dwarf"], sl)
+    # retype the name and hit Put them up straight away (before the debounced refresh): the target's
+    # level and guild aren't the new name's
+    type_text(sim, spencer, obj(spencer, W + ".nameBox"), "Freshface")
+    click(spencer, W + ".go")
+    sim.advance(1)
+    ff = spencer.eval_json("(function() local p = Greenfields.Nemesis:Get('Freshface') local u = p and p.putUps[1] "
+                           "local d = u and Greenfields.Store:Get('wanted', u.id) return d and {d.l or false, d.g or false} end)()")
+    check("put-up form: a retyped name doesn't take the old target's level and guild", ff == [False, False], ff)
+    spencer.eval_json("Greenfields.Nemesis:TakeDown('Freshface')")
+    spencer.lua(W + ":Hide()")
+    put(spencer, "target", None)
+    help_text = spencer.eval_json("Greenfields.slash.wanted and Greenfields.slash.wanted.help")
+    check("put-up slash: the help mentions add [name]", "add [name]" in str(help_text), help_text)
+
+    # --- the poster menu: Take my poster down for the adder only ------------------------------------------
+    sim.advance(10)
+
+    def poster_menu(c):
+        c.lua("Greenfields.UI:OpenMain('wanted', 'Lookalike')")
+        sim.advance(1)
+        click(c, "Greenfields.Nemesis.page.hero", "RightButton")
+        sim.advance(0.2)
+        rows = menu_rows(c)
+        c.lua("if GreenfieldsMenu then GreenfieldsMenu:Hide() end")
+        return rows
+
+    ms = {c.name: poster_menu(c) for c in new}
+    foot = {c.name: strip(c.eval_json("Greenfields.Nemesis.page.case.foot:GetText()")) for c in (spencer, shazza)}
+    check("put-up case file: only the adder is told to right-click to take their poster down",
+          "Right-click" in foot["Spencer"] and "Right-click" not in foot["Shazza"], foot)
+    check("put-up menu: the adder gets Take my poster down",
+          "Take my poster down" in ms["Spencer"] and not any(x.startswith("Wasn't them") for x in ms["Spencer"]), ms["Spencer"])
+    check("put-up menu: nobody else does (the officer still tears down)",
+          "Take my poster down" not in ms["Bazza"] and "Tear the poster down (officer)" in ms["Bazza"] and "Take my poster down" not in ms["Shazza"],
+          ms)
+    spencer.lua("Greenfields.UI:OpenMain('wanted', 'Lookalike')")
+    sim.advance(1)
+    click(spencer, "Greenfields.Nemesis.page.hero", "RightButton")
+    sim.advance(0.2)
+    spencer.lua_hw("for _, r in ipairs(GreenfieldsMenu.rows) do if r:IsShown() and r.text:GetText() == 'Take my poster down' then r:Click() break end end")
+    sim.advance(10)
+    gone = [status(c, "Lookalike") for c in sim.clients]
+    check("put-up menu: Take my poster down takes it down everywhere", gone == ["none"] * len(sim.clients), gone)
+    for c in sim.clients:
+        c.lua("Greenfields.UI:HideMain()")
+
+    # --- a day on: daily's done ---------------------------------------------------------------------------
+    sim.epoch += 86400 + 60
+    sim.advance(5)
+    later = [putup(spencer, {"name": "Randy"}), putup(spencer, {"name": "Dailyman"})]
+    sim.advance(10)
+    check("put-up daily: a day later the adder can put them up again (collected, and taken down)",
+          [x[:1] for x in later] == [[True], [True]] and status(bazza, "Randy") == "wanted", later)
+
+    # --- a copy that missed a tear-down doesn't put the poster back up with a face fill-in ------------------
+    def run_wide(c, tag):
+        rep = collect_client_report(c)
+        check("put-up: no Lua errors on " + tag, not rep["errors"] and not rep["addonErrors"], (rep["errors"] + rep["addonErrors"])[:3])
+        check("put-up: nothing blocked on " + tag, not rep["forbidden"], rep["forbidden"][:3])
+        check("put-up: no secret misuse on " + tag, not rep.get("taint"), (rep.get("taint") or [])[:3])
+        tm = (rep.get("timers") or {}).get("max") or 0
+        check("put-up: timers within budget on %s (peak %d <= 50)" % (tag, tm), tm <= 50, rep.get("timers"))
+        lay = [x for x in rep.get("layoutIssues", []) if "NemesisUI.lua" in json.dumps(x)]
+        check("put-up: no layout problems in NemesisUI on " + tag, not lay, lay[:3])
+
+    putup(shazza, {"name": "Mate"})
+    sim.advance(10)
+    run_wide(shazza, "Shazza (before logging off)")
+    shazza.online = False
+    torn = bazza.eval_json("Greenfields.Nemesis:TearDown('Mate')")
+    sim.advance(10)
+    held = shazza.eval_json("Greenfields.Nemesis:Get('Mate') and Greenfields.Nemesis:Get('Mate').status")
+    _login = sim.login
+    mate = stranger("Mate", race="Human", **{"class": "MAGE"})
+
+    def login_and_look(nc, ui_reload=False):
+        _login(nc, ui_reload=ui_reload)
+        sim.schedule(5, lambda: put(nc, "target", mate))
+    sim.login = login_and_look
+    try:
+        reload_client(sim, res, shazza, report=False)
+    finally:
+        del sim.login
+    shazza = sim.by_name["Shazza"]
+    shazza.set_scenario("wanted-putup")
+    new[2] = shazza
+    sim.advance(150)
+    put(shazza, "target", None)
+    sim.advance(2)
+    back = [status(c, "Mate") for c in sim.clients]
+    check("put-up face: a copy that missed an officer's tear-down doesn't put the poster back up (no fill-in just after login)",
+          torn == 1 and held == "wanted" and back == ["none"] * len(sim.clients), [torn, held, back])
+
+    # --- the whole run -------------------------------------------------------------------------------------
+    for c in sim.clients:
+        run_wide(c, c.name + (" (v1.4.1)" if c is kev else ""))
     return sim
 
 
@@ -3464,6 +4272,2826 @@ def scenario_nearby(res, render_dir):
         rep = collect_client_report(c)
         check("no Lua errors on " + c.name, not rep["errors"] and not rep["addonErrors"], rep["errors"] + rep["addonErrors"])
         check("nothing blocked on " + c.name, not rep["forbidden"], rep["forbidden"])
+    sc["time"] = round(time.time() - t0, 1)
+    return sim
+
+
+def pugs_fixes(res, check):
+    """The review's pug fixes, on three fresh clients of their own (Spencer GM, Bazza officer, Shazza
+    member) so every part starts clean: replies (yes wins, a soft no's a week off, a hard no is Don't whisper,
+    Allow whispers), whispers the game blocks or swallows taken back, the send-time re-check, the Book rebuilt
+    for names and GUIDs, the INFORM's GUID, invites still out, the raid that's on now, the login settle,
+    what the Book trusts, coming back to the same group, and the card, menu and panel fixes. Check names
+    start with the finding they lock in."""
+    L = to_lua
+    fx = Sim(3, "pugs-fixes")
+    fx.boot(stagger=3, settle=60)       # a minute in: still inside the 2-minute settle (D8)
+    for c in fx.clients:
+        c.set_scenario("pugs-fixes")
+    spencer, bazza, shazza = fx.clients[:3]
+    PR, RP = "GreenfieldsPugPrompt", "GreenfieldsRingPanel"
+    PAGE = "Greenfields.UI.pages.roster.frame"
+    V = PAGE + ".views.pugs"
+    DM = {"name": "Deadmines", "type": "party", "difficultyID": 1, "difficultyName": "Normal", "maxPlayers": 5,
+          "instanceID": 36, "groupSize": 5}
+
+    def ev(c, expr):
+        return c.eval_json(expr)
+
+    def lst(v):
+        return v if isinstance(v, list) else []
+
+    def tbl(v):
+        return v if isinstance(v, dict) else {}
+
+    def hw(c, code):
+        r = c.lua_hw(code)
+        return r[-1] if isinstance(r, tuple) else r
+
+    def rate(c, x, v=1):
+        return c.eval_json("{Greenfields.Pugs:Rate(%s, %s)}" % (L(x), L(v)))
+
+    def click(c, expr, button="LeftButton"):
+        obj = c.rt.eval("function() return %s end" % expr)()
+        return c.MOCK.UserClick(obj, button)
+
+    def strip(s):
+        return re.sub(r"\|c[0-9a-fA-F]{8}|\|r", "", str(s or ""))
+
+    def whispers(c):
+        return [m for m in c.jsonv(c.MOCK.chatLog) if m.get("chatType") == "WHISPER"]
+
+    def sent_to(c, n0):
+        # whispers that really went (not blocked, not swallowed)
+        return [m.get("target") for m in whispers(c)[n0:] if not m.get("blocked")]
+
+    def ring(c, ids):
+        return hw(c, "Greenfields.Pugs:Book() local s, why, left, sk = Greenfields.Pugs:Ring(%s) "
+                     "return tostring(s) .. ':' .. tostring(why) .. ':' .. #left .. ':' .. table.concat(sk or {}, ',')" % L(ids))
+
+    def cands(c, opts=None):
+        return lst(c.eval_json("(function() local o = {} for _, e in ipairs(Greenfields.Pugs:RingCandidates(%s)) do o[#o + 1] = e.id end "
+                               "return o end)()" % L(opts or {})))
+
+    def counts(c, i):
+        return c.eval_json("(function() local e = Greenfields.Pugs:Get(%s) return e and e.n or 0 end)()" % L(i))
+
+    def all_counts(i):
+        return [counts(c, i) for c in fx.clients]
+
+    def status(c, i):
+        return c.eval_json("Greenfields.Pugs:RingStatus(%s)" % L(i))
+
+    def has(c, table, i):
+        return c.eval_json("GreenfieldsDB.pugs.%s[%s] ~= nil" % (table, L(i)))
+
+    def ticked(c):
+        return lst(c.eval_json("GreenfieldsRingPanel:Ticked()"))
+
+    def note(c):
+        return strip(c.eval_json(RP + ".note:GetText()"))
+
+    def panel_row(c, i):
+        return c.eval_json("(function() for n, r in ipairs(GreenfieldsRingPanel.rows) do if r:IsShown() and r.item and r.item.id == %s "
+                           "then return n end end end)()" % L(i))
+
+    def panel_status(c, i):
+        return strip(c.eval_json("(function() for _, r in ipairs(GreenfieldsRingPanel.rows) do if r:IsShown() and r.item and r.item.id == %s "
+                                 "then return r.status:GetText() end end end)()" % L(i)))
+
+    def menu_rows(c):
+        return [str(x) for x in lst(c.eval_json("(function() local o = {} if not (GreenfieldsMenu and GreenfieldsMenu:IsShown()) then return o end "
+                                                "for _, r in ipairs(GreenfieldsMenu.rows) do if r:IsShown() then o[#o + 1] = r.text:GetText() or '' end end "
+                                                "return o end)()"))]
+
+    def menu_click(c, text):
+        return c.lua_hw("for _, r in ipairs(GreenfieldsMenu.rows) do if r:IsShown() and r.text:GetText() == %s then r:Click() return true end end "
+                        "return false" % L(text))
+
+    def tip_lines(c):
+        return [strip(x) for x in lst(c.eval_json(
+            "(function() local o = {} for i = 1, GameTooltip:NumLines() do local l = _G['GameTooltipTextLeft' .. i] "
+            "local r = _G['GameTooltipTextRight' .. i] o[#o + 1] = ((l and l:GetText()) or '') .. ' | ' .. ((r and r:IsShown() "
+            "and r:GetText()) or '') end return o end)()"))]
+
+    def hover(c, expr):
+        obj = c.rt.eval("function() return %s end" % expr)()
+        c.Game.CursorTo(obj)
+        c.MOCK.UserEnter(obj)
+        t = " / ".join(tip_lines(c))
+        c.MOCK.UserLeave(obj)
+        c.lua("GameTooltip:Hide()")
+        return t
+
+    def card(c):
+        return [c.eval_json(PR + " ~= nil and " + PR + ":IsShown() and true or false"),
+                c.eval_json(PR + " ~= nil and " + PR + ".ask and " + PR + ".ask.id or nil")]
+
+    def set_asks(c, spec):
+        c.lua("local a = ... local ca = Greenfields.cdb.pugs local t = GetServerTime() ca.asks = {} "
+              "for i, x in ipairs(a) do ca.asks[i] = { id = x[1], t = t, z = x[2], secs = 900, pugs = x[3], people = {} } end "
+              "Greenfields.Pugs:Invalidate()", c.rt.execute("return " + L(spec)))
+
+    def seed_met(c, fulls):
+        recs = {}
+        for full in fulls:
+            w = fx.world[full]
+            recs[full.lower().replace(" ", "_")] = {"n": full, "c": w["class"], "r": w["race"], "l": w["level"], "g": w["guid"],
+                                                    "z": "Deadmines", "secs": 900, "runs": 1}
+        c.lua("local m, t = Greenfields.cdb.pugs.met, GetServerTime() for id, r in pairs(...) do r.first, r.last, r.seen = t - 3600, t, t m[id] = r end",
+              c.rt.execute("return " + L(recs)))
+
+    def listen(c):
+        c.lua("local ev, n = {}, {} rawset(_G, 'FxRing', ev) rawset(_G, 'FxToasts', n) "
+              "Greenfields:On('GF_PUG_RING', function(id, s, d) ev[#ev + 1] = tostring(id) .. ':' .. tostring(s) "
+              ".. (type(d) == 'table' and (':' .. table.concat(d, ',')) or '') end) "
+              "local UI = Greenfields.UI local o = UI.Toast UI.Toast = function(s, t) n[#n + 1] = { title = t.title, text = t.text } return o(s, t) end")
+
+    def ring_events(c, since=0):
+        return [str(x) for x in lst(c.eval_json("rawget(_G, 'FxRing')"))[since:]]
+
+    def wipe():
+        # this session's ring word and everyone's stamps, back to nothing (what came before was its own test)
+        fx.advance(4)
+        for c in fx.clients:
+            c.lua("local p, P = GreenfieldsDB.pugs, Greenfields.Pugs p.rang, p.replied, p.noRing, p.saidNo, p.bounced, p.log = {}, {}, {}, {}, {}, {} "
+                  "P.ring.live, P.ring.undone, P.ring.batches, P.ring.blocked = {}, {}, {}, false P.T.RING_BATCH = 5 P:Invalidate()")
+        fx.advance(1)
+
+    def no_inform(drop=None):
+        # the server's echo of my whisper (CHAT_MSG_WHISPER_INFORM) doesn't come: for everyone, or for `drop`
+        real = fx.chat_to
+
+        def fake(clients, event, *a):
+            tgt = a[1].decode() if isinstance(a[1], bytes) else str(a[1])
+            if event == "CHAT_MSG_WHISPER_INFORM" and (drop is None or tgt in drop):
+                return None
+            return real(clients, event, *a)
+        fx.chat_to = fake
+        return real
+
+    for c in fx.clients:
+        listen(c)
+
+    BOOK = [("Randy", "McGee", "ROGUE", "Human"), ("Kylie", "Pike", "PRIEST", "Dwarf"), ("Mick", "Dundee", "WARRIOR", "Dwarf"),
+            ("Kev", "Bloggs", "SHAMAN", "Dwarf"), ("Narelle", "Fox", "HUNTER", "Dwarf"), ("Narelle", "Kerr", "ROGUE", "Human"),
+            ("Trev", "Swift", "MAGE", "Gnome"), ("Shaz", "Dunn", "DRUID", "NightElf"), ("Wayne", "Kerr", "HUNTER", "NightElf")]
+    for f, s, cl, r in BOOK:
+        fx.add_pug(f, s, cl, r, 60)
+    fulls = [f + " " + s for f, s, *_ in BOOK]
+    ids = [x.lower().replace(" ", "_") for x in fulls]
+    # Spencer's never met Kev (D4: only the Book knows his name and GUID); Shazza's met three
+    seed_met(spencer, [f for f in fulls if f != "Kev Bloggs"])
+    seed_met(bazza, fulls)
+    seed_met(shazza, ["Randy McGee", "Kylie Pike", "Mick Dundee"])
+
+    # --- sync-2 (D8): two minutes after login, no rating, and the card waits ------------------------------
+    check("sync-2: a minute after login, still settling", [ev(c, "Greenfields.Pugs:Settling()") for c in fx.clients] == [True, True, True],
+          [ev(c, "Greenfields.Pugs:Settling()") for c in fx.clients])
+    check("sync-2: Rate says settling", rate(spencer, "Randy McGee") == [False, "settling"], rate(spencer, "Randy McGee"))
+    check("sync-2: and says it plain", ev(spencer, "Greenfields.Pugs:Why('settling')")
+          == "Still syncing with the guild. Try again in a minute.")
+    set_asks(spencer, [["fxS", "Deadmines", ["randy_mcgee", "kylie_pike"]]])
+    spencer.lua("Greenfields.PugsUI:Present(Greenfields.Pugs:Asks()[1])")
+    fx.advance(6)
+    check("sync-2: the card waits while settling", card(spencer)[0] is False, card(spencer))
+    spencer.lua("Greenfields.PugsUI.Menu(Greenfields.Pugs:Get('randy_mcgee'))")
+    mr = menu_rows(spencer)
+    check("sync-2: the menu's Kudos says it's still syncing", any("Still syncing" in x for x in mr), mr)
+    spencer.lua("Greenfields.UI:CloseMenu()")
+    fx.advance(70)
+    check("sync-2: settled two minutes in", [ev(c, "Greenfields.Pugs:Settling()") for c in fx.clients] == [False, False, False])
+    check("sync-2: and the held card comes up by itself", card(spencer) == [True, "fxS"], card(spencer))
+    spencer.lua("Greenfields.Pugs:Drop('fxS') GreenfieldsPugPrompt:Hide()")
+    fx.advance(1)
+    refused = []
+    for c, who in ((spencer, [f for f in fulls if f != "Kev Bloggs"]), (bazza, fulls), (shazza, ["Randy McGee", "Kylie Pike", "Mick Dundee"])):
+        for full in who:
+            r = rate(c, full)
+            if r != [True]:
+                refused.append((c.name, full, r))
+    fx.advance(10)
+    check("sync-2: once it's settled, Rate works", not refused, refused)
+
+    # --- logic-1 / sync-1 (D1): yes wins; a soft no's a week off; a hard no is Don't whisper ---------------------
+    want = {}
+    for t in ("no dramas", "no drama", "no probs", "no prob", "no problem", "no problems", "no rush", "no stress", "no wuckas",
+              "no worries", "no wukkas", "on my way", "nah yeah", "np", "yea", "yup", "ya", "sweet", "defs", "inbound",
+              "yep no dramas", "sure, no problem", "no probs, inv me", "keen! no gear yet but", "omw, no rush", "ok np"):
+        want[t] = "yes"
+    for t in ("yeah nah", "nah busy tonight", "nah", "no", "nope", "Nah cheers"):
+        want[t] = "no"
+    for t in ("stop whispering", "not interested", "stop", "leave me alone", "don't whisper me", "dont whisper", "go away",
+              "piss off", "fuck off", "f off", "get stuffed", "rack off", "yeah nah, piss off"):
+        want[t] = "stop"
+    want["who is this"] = None
+    got = {t: ev(spencer, "Greenfields.Pugs.ReplyKind(%s)" % L(t)) for t in want}
+    check("logic-1: every Aussie yes is a yes (yes beats a bare no), yeah nah is a no, the rude ones are a hard no",
+          got == want, {t: (g, want[t]) for t, g in got.items() if g != want[t]})
+    two = {t: ev(spencer, "{Greenfields.Pugs.Classify(%s)}" % L(t)) for t in ("yep no dramas", "nah busy tonight", "stop whispering")}
+    check("logic-1: Classify still gives yes, no", two == {"yep no dramas": [True, False], "nah busy tonight": [False, True],
+                                                           "stop whispering": [False, True]}, two)
+    r = ring(spencer, ["randy_mcgee", "kylie_pike", "mick_dundee"])
+    fx.advance(4)
+    check("sync-1: three whispered", r == "3:nil:0:", r)
+    fx.pug_whisper(spencer, "Randy McGee", "yep no dramas")
+    fx.advance(2)
+    check("sync-1: 'yep no dramas' is a yes, nobody's crossed him off", status(spencer, "randy_mcgee") == "keen"
+          and not any(has(c, t, "randy_mcgee") for c in (spencer, bazza) for t in ("noRing", "saidNo")), status(spencer, "randy_mcgee"))
+    fx.pug_whisper(spencer, "Kylie Pike", "nah busy tonight")
+    fx.advance(2)
+    check("sync-1: 'nah busy tonight' is a soft no: said-no here, not Don't whisper",
+          has(spencer, "saidNo", "kylie_pike") and not has(spencer, "noRing", "kylie_pike") and status(spencer, "kylie_pike") == "replied")
+    e = tbl(ev(bazza, "Greenfields.Pugs:Get('kylie_pike')"))
+    check("sync-1: the soft no reaches Bazza (PR s): saidNo on the entry, no noRing, off the Pug finder",
+          has(bazza, "saidNo", "kylie_pike") and e.get("saidNo") and not e.get("noRing")
+          and "kylie_pike" not in cands(bazza, {"includeRung": True}), (e.get("saidNo"), e.get("noRing")))
+    fx.pug_whisper(spencer, "Mick Dundee", "stop whispering")
+    fx.advance(2)
+    check("sync-1: 'stop whispering' is a hard no: Don't whisper on every client (PR n), no said-no",
+          [has(c, "noRing", "mick_dundee") for c in fx.clients] == [True, True, True] and not has(spencer, "saidNo", "mick_dundee"),
+          [has(c, "noRing", "mick_dundee") for c in fx.clients])
+    check("sync-1: the entry says noRing", tbl(ev(bazza, "Greenfields.Pugs:Get('mick_dundee')")).get("noRing") is not None)
+    bazza.lua("GreenfieldsDB.pugs.saidNo.kylie_pike = GetServerTime() - 7 * 86400 - 5 Greenfields.Pugs:Invalidate()")
+    check("sync-1: a week on, the soft no's over", tbl(ev(bazza, "Greenfields.Pugs:Get('kylie_pike')")).get("saidNo") is None
+          and "kylie_pike" in cands(bazza, {"includeRung": True}), cands(bazza, {"includeRung": True}))
+    bazza.lua("Greenfields.Pugs:Prune()")
+    check("sync-1: and Prune drops it", not has(bazza, "saidNo", "kylie_pike"))
+    bazza.lua("GreenfieldsDB.pugs.saidNo.kylie_pike = GetServerTime() Greenfields.Pugs:Invalidate()")
+    check("sync-1: Allow whispers is officers' only", shazza.eval_json("{Greenfields.Pugs:RingAgain('mick_dundee')}") == [False, "notofficer"])
+    check("sync-1: Allow whispers wants a name", bazza.eval_json("{Greenfields.Pugs:RingAgain('')}") == [False, "invalid"])
+    r1 = bazza.eval_json("{Greenfields.Pugs:RingAgain('Mick Dundee')}")
+    r2 = bazza.eval_json("{Greenfields.Pugs:RingAgain('kylie_pike')}")
+    fx.advance(2)
+    clear = [not has(c, t, i) for c in fx.clients for t in ("noRing", "saidNo") for i in ("mick_dundee", "kylie_pike")]
+    check("sync-1: an officer's Allow whispers clears Don't whisper and said-no on every client (PR c)", r1 == [True] and r2 == [True] and all(clear),
+          (r1, r2, clear))
+    spencer.lua("GreenfieldsDB.pugs.noRing.wayne_kerr = GetServerTime() Greenfields.Pugs:Invalidate()")
+    shazza.lua("Greenfields.Comm:Guild('PR', { i = { 'wayne_kerr' }, k = 'c' }, 'NORMAL')")
+    fx.advance(2)
+    check("sync-1: a member's PR c changes nothing", has(spencer, "noRing", "wayne_kerr"))
+    shazza.lua("Greenfields.Comm:Guild('PR', { i = { 'trev_swift' }, k = 's' }, 'NORMAL')")
+    fx.advance(2)
+    check("sync-1: anyone's PR s is heard (a member can be the one who was told no)", has(spencer, "saidNo", "trev_swift"))
+
+    # --- logic-2 / client-1 (D2): the game blocks the whispers: taken back, guild-wide ---------------------------
+    wipe()
+    spencer.lua("Greenfields.PugsUI:OpenRing()")
+    fx.advance(0.5)
+    spencer.lua("GreenfieldsRingPanel.ticked = { narelle_fox = true, shaz_dunn = true } GreenfieldsRingPanel:Refresh()")
+    log0 = ev(spencer, "#GreenfieldsDB.pugs.log")
+    e0 = len(ring_events(spencer))
+    spencer.Game.BlockChat("WHISPER", True)
+    n0 = len(whispers(spencer))
+    click(spencer, RP + ".send")
+    fx.advance(1)
+    spencer.Game.BlockChat("WHISPER", False)
+    fx.advance(4)
+    evs = ring_events(spencer, e0)
+    check("logic-2: blocked: nothing went", sent_to(spencer, n0) == [], sent_to(spencer, n0))
+    check("logic-2: blocked: no sent stamp here or on Bazza", not any(has(c, "rang", i) for c in (spencer, bazza) for i in ("narelle_fox", "shaz_dunn")))
+    check("logic-2: blocked: the cap's given back", ev(spencer, "#GreenfieldsDB.pugs.log") == log0, (log0, ev(spencer, "#GreenfieldsDB.pugs.log")))
+    check("logic-2: blocked: GF_PUG_RING undone for each, then (nil, undone, ids)", "narelle_fox:undone" in evs and "shaz_dunn:undone" in evs
+          and any(x.startswith("nil:undone:") and "narelle_fox" in x and "shaz_dunn" in x for x in evs), evs)
+    check("logic-2: blocked: both still on Bazza's Pug finder", {"narelle_fox", "shaz_dunn"} <= set(cands(bazza)), cands(bazza))
+    check("client-1: blocked: the panel ticks them again and says so", {"narelle_fox", "shaz_dunn"} <= set(ticked(spencer))
+          and "2 didn't go through. One at a time from here." in note(spencer), (ticked(spencer), note(spencer)))
+    check("client-1: blocked: one at a time from here", ev(spencer, "Greenfields.Pugs.T.RING_BATCH") == 1)
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+
+    # one answered, one's echo lags: the batch got out, so both are shared
+    wipe()
+    real = no_inform({"Shaz Dunn"})
+    try:
+        r = ring(spencer, ["narelle_fox", "shaz_dunn"])
+        fx.advance(1.5)
+        early = has(bazza, "rang", "narelle_fox")
+        fx.advance(3)
+    finally:
+        fx.chat_to = real
+    check("logic-2: partly answered: the answered one's shared straight away", r == "2:nil:0:" and early is True, (r, early))
+    check("R1: partly answered: the other's still sent at 4.5 s, stamped here only", status(spencer, "shaz_dunn") == "sent"
+          and has(spencer, "rang", "shaz_dunn") and not has(bazza, "rang", "shaz_dunn"), status(spencer, "shaz_dunn"))
+    fx.advance(4)
+    check("R1: partly answered: no echo by 8 s: unsure, taken back, never shared", status(spencer, "shaz_dunn") == "unsure"
+          and not has(spencer, "rang", "shaz_dunn") and not has(bazza, "rang", "shaz_dunn"), status(spencer, "shaz_dunn"))
+
+    # client-4: swallowed with no event at all (Game.BlockChat silent)
+    wipe()
+    spencer.lua("Greenfields.PugsUI:OpenRing()")
+    fx.advance(0.5)
+    spencer.lua("GreenfieldsRingPanel.ticked = { randy_mcgee = true, kylie_pike = true } GreenfieldsRingPanel:Refresh()")
+    log0 = ev(spencer, "#GreenfieldsDB.pugs.log")
+    e0 = len(ring_events(spencer))
+    blk0 = ev(spencer, "Greenfields.Pugs.diag.block")
+    spencer.Game.BlockChat("WHISPER", spencer.rt.execute("return { silent = true, perClick = 0 }"))
+    n0 = len(whispers(spencer))
+    click(spencer, RP + ".send")
+    fx.advance(1.5)
+    mid = [has(bazza, "rang", "randy_mcgee"), has(spencer, "rang", "randy_mcgee")]
+    fx.advance(7)
+    spencer.Game.BlockChat("WHISPER", False)
+    swallowed = [w for w in whispers(spencer)[n0:] if w.get("blocked") == "silent"]
+    check("client-4: the mock's silent mode: both lines swallowed, no event", len(swallowed) == 2 and sent_to(spencer, n0) == []
+          and ev(spencer, "Greenfields.Pugs.diag.block") == blk0, (len(swallowed), blk0, ev(spencer, "Greenfields.Pugs.diag.block")))
+    check("client-4: swallowed: stamped here at the click, shared with nobody before the 3 s look", mid == [False, True], mid)
+    check("client-4: swallowed: after the look, unstamped everywhere, the cap given back",
+          not any(has(c, "rang", i) for c in fx.clients for i in ("randy_mcgee", "kylie_pike")) and ev(spencer, "#GreenfieldsDB.pugs.log") == log0)
+    check("U1: swallowed: quiet leaves them unticked (both unsure)", not ({"randy_mcgee", "kylie_pike"} & set(ticked(spencer)))
+          and status(spencer, "randy_mcgee") == "unsure" and "randy_mcgee:unsure" in ring_events(spencer, e0)
+          and any(x.startswith("nil:undone:") for x in ring_events(spencer, e0)), (ticked(spencer), note(spencer)))
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+    fx.pug_whisper(spencer, "Randy McGee", "yeah keen")
+    fx.advance(2)
+    check("client-1: a late answer to a taken-back whisper re-stamps it and the guild hears",
+          status(spencer, "randy_mcgee") == "keen" and has(bazza, "rang", "randy_mcgee") and ev(spencer, "#GreenfieldsDB.pugs.log") == log0 + 1)
+
+    # client-4: one whisper a click gets out, the other four vanish
+    wipe()
+    spencer.lua("Greenfields.PugsUI:OpenRing()")
+    fx.advance(0.5)
+    five = ["randy_mcgee", "kylie_pike", "mick_dundee", "narelle_fox", "shaz_dunn"]
+    spencer.lua("local t = {} for _, id in ipairs(...) do t[id] = true end GreenfieldsRingPanel.ticked = t GreenfieldsRingPanel:Refresh()",
+                spencer.rt.execute("return " + L(five)))
+    spencer.Game.BlockChat("WHISPER", spencer.rt.execute("return { silent = true, perClick = 1 }"))
+    n0 = len(whispers(spencer))
+    click(spencer, RP + ".send")
+    fx.advance(4)
+    went = sent_to(spencer, n0)
+    wid = went[0].lower().replace(" ", "_") if len(went) == 1 else None
+    others = [i for i in five if i != wid]
+    check("client-4: one a click: the first one went and got there", wid in five and status(spencer, wid) == "got"
+          and has(bazza, "rang", wid) and len(whispers(spencer)) - n0 == 5, (went, wid and status(spencer, wid)))
+    check("client-4: one a click: the batch drops to one", ev(spencer, "Greenfields.Pugs.T.RING_BATCH") == 1)
+    fx.advance(5)
+    check("R1: one a click: the other four never echoed: unsure, never shared",
+          len(others) == 4 and not any(has(bazza, "rang", i) for i in others) and all(status(spencer, i) == "unsure" for i in others),
+          [(has(bazza, "rang", i), status(spencer, i)) for i in others])
+    spencer.Game.BlockChat("WHISPER", False)
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+
+    # --- ui-1 / integration-1 (D3): the send-time re-check ------------------------------------------------
+    wipe()
+    bazza.lua("Greenfields.PugsUI:OpenRing()")
+    fx.advance(0.5)
+    three = ["mick_dundee", "narelle_fox", "shaz_dunn"]
+    bazza.lua("local t = {} for _, id in ipairs(...) do t[id] = true end GreenfieldsRingPanel.ticked = t GreenfieldsRingPanel:Refresh()",
+              bazza.rt.execute("return " + L(three)))
+    tk0 = sorted(ticked(bazza))
+    r = ring(spencer, three)
+    fx.advance(4)
+    st = panel_status(bazza, "mick_dundee")
+    check("integration-1: Bazza's open panel unticks the three Spencer just whispered", tk0 == sorted(three) and ticked(bazza) == []
+          and "Sent by Spencer" in st, (tk0, ticked(bazza), st))
+    nb = len(whispers(bazza))
+    click(bazza, RP + ".send")
+    fx.advance(1)
+    check("integration-1: Bazza's Send whispers nobody twice", r == "3:nil:0:" and len(whispers(bazza)) == nb, (r, sent_to(bazza, nb)))
+    r = ring(bazza, three)
+    check("ui-1: Ring itself skips them (sent 0, the 4th return names all three)", r == "0:none:0:" + ",".join(three) and len(whispers(bazza)) == nb, r)
+    bazza.lua("GreenfieldsRingPanel:Hide()")
+    spencer.lua("GreenfieldsDB.pugs.saidNo.randy_mcgee = GetServerTime() Greenfields.Pugs:Invalidate()")
+    fx.set_group("party", ["Spencer", "Kylie Pike"], "Spencer")
+    fx.advance(3)
+    r = ring(spencer, ["randy_mcgee", "kylie_pike", "mick_dundee", "trev_swift"])
+    check("ui-1: a said-no, one in my group and one whispered: skipped; the rest goes", r == "1:nil:0:randy_mcgee,kylie_pike,mick_dundee", r)
+    fx.clear_group()
+    fx.advance(4)
+    wipe()
+    spencer.lua("Greenfields.PugsUI:OpenRing()")
+    fx.advance(0.5)
+    n = panel_row(spencer, "narelle_fox")
+    was = "narelle_fox" in ticked(spencer)
+    click(spencer, RP + ".rows[%d]" % (n or 1), "RightButton")
+    fx.advance(0.1)
+    menu_click(spencer, "Don't whisper")
+    fx.advance(0.5)
+    check("ui-1: Don't whisper in the panel unticks the row for good", was and "narelle_fox" not in ticked(spencer)
+          and not ev(spencer, RP + ".canTick.narelle_fox") and "Don't whisper" in panel_status(spencer, "narelle_fox"),
+          (was, ticked(spencer), panel_status(spencer, "narelle_fox")))
+    n0 = len(whispers(spencer))
+    click(spencer, RP + ".send")
+    fx.advance(1)
+    check("ui-1: and Send leaves them out", "Narelle Fox" not in sent_to(spencer, n0) and sent_to(spencer, n0), sent_to(spencer, n0))
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+
+    # --- logic-3 / client-2 (D4), client-3 (D5): the Book's names and GUIDs, the INFORM's GUID -------------------
+    wipe()
+    check("logic-3: Spencer's never met Kev", ev(spencer, "Greenfields.cdb.pugs.met.kev_bloggs == nil") is True)
+    r = ev(spencer, "(function() Greenfields.Pugs:Invalidate() return {Greenfields.Pugs:Invite('kev_bloggs')} end)()")
+    check("logic-3: Invite straight after an Invalidate works", r == [True], r)
+    r = ring(spencer, ["kev_bloggs"])
+    fx.advance(4)
+    spencer.lua("Greenfields.Pugs:Invalidate()")
+    fx.pug_whisper(spencer, "Kev Bloggs", "yeah keen", sender="Kev")
+    fx.advance(1)
+    check("client-2: a bare 'Kev' with his GUID matches with the Book let go", r == "1:nil:0:" and status(spencer, "kev_bloggs") == "keen",
+          (r, status(spencer, "kev_bloggs")))
+    real = no_inform()
+    try:
+        spencer.lua("Greenfields.Pugs:Invalidate()")
+        r = ring(spencer, ["narelle_kerr", "narelle_fox"])
+        for full in ("Narelle Kerr", "Narelle Fox"):
+            spencer.Game.DeliverChat("CHAT_MSG_WHISPER_INFORM", "hi", "Narelle",
+                                     spencer.rt.execute("return { rawSender = true, guid = %s }" % L(fx.world[full]["guid"])))
+        fx.advance(4)
+    finally:
+        fx.chat_to = real
+    st = [status(spencer, "narelle_kerr"), status(spencer, "narelle_fox")]
+    check("client-3: two Narelles whispered, a bare 'Narelle' INFORM with each GUID: both delivered", r == "2:nil:0:" and st == ["got", "got"]
+          and ev(spencer, "Greenfields.Pugs.T.RING_BATCH") == 5, (r, st))
+
+    # --- logic-5, logic-6, integration-3, client-5 (D6), logic-8 (D7): invites and the raid that's on --------------
+    wipe()
+    fx.advance(121)
+    keen6 = ["randy_mcgee", "kylie_pike", "mick_dundee", "narelle_fox", "narelle_kerr", "shaz_dunn"]
+    for i in keen6:
+        spencer.lua("Greenfields.Pugs:MarkKeen(%s)" % L(i))
+    spencer.lua("Greenfields.PugsUI:OpenRing()")
+    fx.advance(0.5)
+    i0 = len(fx.invites)
+    click(spencer, RP + ".inviteKeen")
+    fx.advance(0.5)
+    check("client-5: solo with six yeses: four go, and it says so (no raid button: nothing to turn yet)",
+          len(fx.invites) == i0 + 4 and note(spencer) == "Invites sent to 4. Four at a time till you've got a group. Make it a raid once they're in."
+          and ev(spencer, RP + ".raid:IsShown()") is False, (len(fx.invites) - i0, note(spencer)))
+    first4 = [x["target"] for x in fx.invites[i0:]]
+    fx.set_group("party", ["Spencer"] + first4[:2], "Spencer")
+    fx.advance(3)
+    r = hw(spencer, "local s, why, raid = Greenfields.Pugs:InviteKeen(%s) return tostring(s) .. ':' .. tostring(why) .. ':' .. tostring(raid)" % L(keen6))
+    check("logic-5: a party of three with two invites still out has no room", r == "0:full:true", r)
+    click(spencer, RP + ".inviteKeen")
+    fx.advance(0.5)
+    check("logic-6: a party that's full says make it a raid, with the button", note(spencer) == "Not enough room. Make it a raid first."
+          and ev(spencer, RP + ".raid:IsShown()") is True, note(spencer))
+    fx.advance(121)
+    r = hw(spencer, "local s, why, raid = Greenfields.Pugs:InviteKeen(%s) return tostring(s) .. ':' .. tostring(why) .. ':' .. tostring(raid)" % L(keen6))
+    check("logic-5: two minutes on, the ones that never came lapse: two seats", r == "2:full:true", r)
+    fx.clear_group()
+    fx.advance(3)
+    ok = hw(spencer, "local ok = Greenfields.Raids:CreateEvent({ title = 'Hyjal Wednesday', instance = 'Hyjal Summit', time = GetServerTime() + 86400, "
+                     "duration = 10800 }, 1) return ok")
+    fx.advance(2)
+    size = ev(spencer, "Greenfields.Raids:Upcoming(1)[1].size")
+    roster = (["Spencer", "Bazza", "Shazza"] + [m[0] for m in FAKE_MEMBERS])[:size if isinstance(size, int) else 20]
+    fx.set_group("raid", roster, "Spencer")
+    fx.advance(125)
+    r = hw(spencer, "local s, why, raid = Greenfields.Pugs:InviteKeen({ 'wayne_kerr', 'trev_swift' }) "
+                    "return tostring(s) .. ':' .. tostring(why) .. ':' .. tostring(raid)")
+    check("integration-3: a full raid is 'raidfull', no raid to make", ok is True and r == "0:raidfull:false", (ok, r, size))
+    spencer.lua("Greenfields.Pugs:MarkKeen('wayne_kerr')")
+    click(spencer, RP + ".inviteKeen")
+    fx.advance(0.5)
+    check("logic-6: and the panel says the raid's full, no button", note(spencer) == "The raid's full." and ev(spencer, RP + ".raid:IsShown()") is False,
+          note(spencer))
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+    fx.clear_group()
+    fx.advance(3)
+    spencer.lua("local e = Greenfields.Raids:Upcoming(1)[1] local d = Greenfields.Store:Get('events', e.id) local nd = {} "
+                "for k, v in pairs(d) do nd[k] = v end nd.time = GetServerTime() - 4500 Greenfields.Store:Put('events', e.id, nd)")
+    fx.advance(2)
+    m1 = ev(spencer, "Greenfields.Pugs:RingMessage({ role = 'healer' })")
+    m2 = ev(spencer, "Greenfields.Pugs:RingMessage({})")
+    check("logic-8: a raid that's already started is 'on now', not a start time gone by",
+          m1 == "Hi {first}, Greenfields need a healer for Hyjal Summit, on now. Interested? Reply yes and I'll send an invite."
+          and m2 == "Hi {first}, Greenfields need a hand for Hyjal Summit, on now. Interested? Reply yes and I'll send an invite.", (m1, m2))
+
+    # --- sync-4, sync-6, sync-8, sync-9 (D9), integration-5: what the Book trusts --------------------------------
+    check("sync-9: pg goes three docs to an update", ev(spencer, "Greenfields.Store.defs.pugs.batch") == 3)
+    check("sync-4: three votes on Randy everywhere", all_counts("randy_mcgee") == [3, 3, 3], all_counts("randy_mcgee"))
+    r = shazza.eval_json("{Greenfields.Store:Put('pugs', '!clear:randy_mcgee:Shazza', { t = GetServerTime() })}")
+    fx.advance(10)
+    held = [c.eval_json("Greenfields.Store:Get('pugs', '!clear:randy_mcgee:Shazza') ~= nil") for c in fx.clients]
+    check("sync-4: a member's marker is stored alike everywhere, and counts for nothing", r == [True] and held == [True] * 3
+          and all_counts("randy_mcgee") == [3, 3, 3], (r, held, all_counts("randy_mcgee")))
+    r = bazza.eval_json("{Greenfields.Pugs:Clear('kylie_pike')}")
+    fx.advance(10)
+    check("sync-4: an officer's clears Kylie everywhere", r == [True] and all_counts("kylie_pike") == [0, 0, 0], all_counts("kylie_pike"))
+    for c in fx.clients:
+        c.Game.SetMemberField("Bazza", "rankIndex", 3)
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    fx.advance(8)
+    check("sync-4: Bazza's demoted: his marker stops counting on every client alike", ev(spencer, "Greenfields.Roster:IsOfficer('Bazza')") is False
+          and all_counts("kylie_pike") == [3, 3, 3], all_counts("kylie_pike"))
+
+    # a client that only gets the marker now (a reinstall) takes it the same as everyone did
+    shazza.lua("Greenfields.Store._data('pugs')['!clear:kylie_pike:Bazza'] = nil Greenfields.Pugs:Invalidate()")
+    for c in fx.clients:
+        c.lua("Greenfields.Store:SyncNow()")
+    fx.advance(120)
+    check("sync-4: a client that's only now hearing of the demoted officer's marker takes it too",
+          shazza.eval_json("Greenfields.Store:Get('pugs', '!clear:kylie_pike:Bazza') ~= nil") is True and all_counts("kylie_pike") == [3, 3, 3],
+          all_counts("kylie_pike"))
+
+    def digests():
+        return [str(c.eval_json("(function() local d = Greenfields.Store:Digest('pugs') return d[1] .. '/' .. d[2] .. '/' .. d[3] end)()"))
+                for c in fx.clients]
+    d1 = digests()
+    mism, _ = compare_datasets(fx, ["pugs"])
+    fx.advance(200)
+    d2 = digests()
+    check("sync-4: and every client's pugs digest agrees, and stays put (no endless resync)", len(set(d1)) == 1 and d1 == d2 and not mism,
+          (d1, d2, mism[:2]))
+    for c in fx.clients:
+        c.Game.SetMemberField("Bazza", "rankIndex", 1)
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    fx.advance(8)
+    base_r, base_k = all_counts("randy_mcgee"), all_counts("kev_bloggs")
+    inject = ("local t = GetServerTime() local d = Greenfields.Store._data('pugs') "
+              "d['Robbo:robbo_greenfield:7'] = { r = t, a = 'Robbo', t = t, d = { v = { "
+              "kev_bloggs = { p = 'Kev Bloggs', v = -1, t = t - 181 * 86400 }, "
+              "randy_mcgee = { p = 'Randy McGee', v = -1, t = t - 179 * 86400 } } } } Greenfields.Pugs:Invalidate()")
+    for c in fx.clients:
+        c.lua(inject)
+    check("sync-6: a 179-day-old pleb counts, a 181-day-old one never does",
+          all_counts("randy_mcgee") == [x + 1 for x in base_r] and all_counts("kev_bloggs") == base_k,
+          (base_r, all_counts("randy_mcgee"), base_k, all_counts("kev_bloggs")))
+    for c in fx.clients:
+        c.Game.RemoveMember("Robbo", None)
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    fx.advance(8)
+    check("sync-8: Robbo's left: his pleb's out", all_counts("randy_mcgee") == base_r, all_counts("randy_mcgee"))
+    for c in fx.clients:
+        c.Game.AddMember("Robbo", "Smith", 3, True)
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    fx.advance(8)
+    check("sync-8: a different Robbo joins: the old Robbo's pleb stays out", ev(spencer, "Greenfields.Roster:IsMember('Robbo')") is True
+          and all_counts("randy_mcgee") == base_r, all_counts("randy_mcgee"))
+    for c in fx.clients:
+        c.Game.RemoveMember("Robbo", "Smith")
+        c.Game.AddMember("Robbo", "Greenfield", 3, False)
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    fx.advance(8)
+    check("sync-8: the real Robbo's back: it counts again", all_counts("randy_mcgee") == [x + 1 for x in base_r], all_counts("randy_mcgee"))
+    m0 = [counts(c, "mick_dundee") for c in (spencer, bazza)]
+    for c in (spencer, bazza):
+        c.Game.RemoveMember("Shazza", None)
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    fx.advance(30)
+    m1 = [counts(c, "mick_dundee") for c in (spencer, bazza)]
+    gone = [c.eval_json("Greenfields.Roster:IsMember('Shazza')") for c in (spencer, bazza)]
+    for c in (spencer, bazza):
+        c.Game.AddMember("Shazza", None, 3, True)
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    fx.advance(8)
+    m2 = [counts(c, "mick_dundee") for c in (spencer, bazza)]
+    check("integration-5: Shazza leaves the guild: her vote on Mick stops counting; she's back, it counts again",
+          m1 == [x - 1 for x in m0] and m2 == m0, (m0, m1, m2, gone))
+
+    # --- the card, the menu and the panel (ui-3, ui-4, ui-5, ui-6, ui-7, ui-8, ui-11, ui-12, integration-2) ----------
+    wipe()
+    spencer.lua("Greenfields.UI:OpenMain('roster', 'pugs')")
+    fx.advance(1)
+    spencer.lua("Greenfields.PugsUI.Menu(Greenfields.Pugs:Get('mick_dundee'))")
+    fx.advance(0.1)
+    spencer.lua("Greenfields:Fire('GF_PEER_SEEN', 'Bazza', {})")
+    fx.advance(1)
+    up1 = ev(spencer, "GreenfieldsMenu:IsShown()")
+    spencer.lua("Greenfields:Fire('GF_ROSTER_UPDATED')")
+    fx.advance(1)
+    check("ui-3 / integration-2: a menu on the Pugs tab stays up through GF_PEER_SEEN and GF_ROSTER_UPDATED",
+          up1 is True and ev(spencer, "GreenfieldsMenu:IsShown()") is True, up1)
+    spencer.lua("Greenfields.UI:ShowPage('roster', 'residents')")
+    fx.advance(0.5)
+    spencer.lua("Greenfields.UI:OpenMenu(nil, { { text = 'x', func = function() end } }, {})")
+    spencer.lua("Greenfields.UI:ShowPage('roster', 'pugs')")
+    fx.advance(0.5)
+    check("integration-2: switching tabs still shuts it", ev(spencer, "GreenfieldsMenu:IsShown()") is False)
+    tl = hover(spencer, V + ".stars.buttons[3]")
+    check("ui-8: the 4+ tooltip says who's in it", "4 stars and up." in tl, tl)
+    # no raw Name-Realm keys: the row, the tooltip, the toast
+    spencer.lua("GreenfieldsDB.pugs.rang.kev_bloggs = { t = GetServerTime(), by = 'Bazza-Arugal' } Greenfields.Pugs:Invalidate()")
+    fx.advance(1)
+    rk = strip(ev(spencer, "(function() for _, r in ipairs(%s.list.rows) do if r:IsShown() and r.entry and r.entry.id == 'kev_bloggs' then "
+                           "return r.status:IsShown() and r.status.label:GetText() or '' end end end)()" % V))
+    check("ui-11: the row says 'Sent by Bazza', never the raw key", rk.startswith("Sent by Bazza") and "Arugal" not in rk, rk)
+    n = ev(spencer, "(function() for n, r in ipairs(%s.list.rows) do if r:IsShown() and r.entry and r.entry.id == 'mick_dundee' then return n end end end)()" % V)
+    spencer.lua("local e = Greenfields.Pugs:Get('mick_dundee') e.mine = e.mine or { v = 1 } e.mine.by = 'Spencealt-Arugal'")
+    tl = hover(spencer, V + ".list.rows[%d]" % (n or 1))
+    check("ui-11: the tooltip's '(on X)' is the short name", "(on Spencealt" in tl and "Arugal" not in tl, tl)
+    spencer.lua("rawset(_G, 'FxRet', Greenfields.Pugs.Retract) Greenfields.Pugs.Retract = function() return false, 'other', 'Spencealt-Arugal' end")
+    spencer.lua("Greenfields.PugsUI.Menu(Greenfields.Pugs:Get('mick_dundee'))")
+    menu_click(spencer, "Take my vote back")
+    spencer.lua("Greenfields.Pugs.Retract = rawget(_G, 'FxRet') Greenfields.Pugs:Invalidate()")
+    fx.advance(0.5)
+    tt = [t for t in lst(ev(spencer, "rawget(_G, 'FxToasts')")) if t.get("title") == "Not this one"]
+    check("ui-11: the take-it-back toast uses the short name", tt and "Spencealt" in tt[-1].get("text", "") and "Arugal" not in tt[-1].get("text", ""), tt[-1:])
+    spencer.lua("GreenfieldsDB.pugs.rang.kev_bloggs = nil Greenfields.Pugs:Invalidate()")
+    # ui-5: opening it again keeps the message and the ticks
+    spencer.lua("Greenfields.PugsUI:OpenRing()")
+    fx.advance(0.3)
+    spencer.MOCK.UserType(spencer.G[RP].msg, "Oi {first}, raid tonight?", True)
+    click(spencer, RP + ".rows[%d]" % (panel_row(spencer, "kylie_pike") or 1))
+    before = [ev(spencer, RP + ".msg:GetText()"), sorted(ticked(spencer))]
+    spencer.lua("Greenfields.PugsUI:OpenRing()")
+    fx.advance(0.3)
+    after = [ev(spencer, RP + ".msg:GetText()"), sorted(ticked(spencer))]
+    check("ui-5: opening the Pug finder again while it's up keeps the message and the ticks", before == after and before[0] == "Oi {first}, raid tonight?"
+          and "kylie_pike" not in after[1] and len(after[1]) > 0, (before, after))
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+    # ui-6: the empty panel names the real cause
+    spencer.lua("local p = GreenfieldsDB.pugs for _, id in ipairs(...) do p.noRing[id] = GetServerTime() end Greenfields.Pugs:Invalidate()",
+                spencer.rt.execute("return " + L(ids)))
+    fx.advance(0.5)
+    spencer.lua("Greenfields.PugsUI:OpenRing()")
+    fx.advance(0.3)
+    et = strip(ev(spencer, RP + ".empty:IsShown() and " + RP + ".empty.text:GetText() or nil"))
+    check("ui-6: everyone crossed off: the empty panel says so, not the ratings", et.startswith("Everyone at this bar has said no"), et)
+    spencer.lua("GreenfieldsRingPanel:Hide() GreenfieldsDB.pugs.noRing = {} Greenfields.Pugs:Invalidate()")
+    spencer.lua("Greenfields.UI:HideMain()")
+    fx.advance(0.5)
+    # ui-4: Not today stops the card waiting behind
+    spencer.lua("Greenfields.Pugs:Quiet(0)")
+    set_asks(spencer, [["fxA", "Deadmines", ["randy_mcgee"]], ["fxB", "Stockade", ["kylie_pike"]]])
+    spencer.lua("Greenfields.PugsUI:Present(Greenfields.cdb.pugs.asks[1])")
+    fx.advance(0.5)
+    spencer.lua("Greenfields.PugsUI:Present(Greenfields.cdb.pugs.asks[2])")
+    fx.advance(0.5)
+    first = card(spencer)
+    click(spencer, PR + ".quiet")
+    fx.advance(7)
+    check("ui-4: Not today: the card waiting behind doesn't pop up", first == [True, "fxA"] and card(spencer)[0] is False, (first, card(spencer)))
+    spencer.lua("Greenfields.Pugs:Quiet(0)")
+    # ui-4: nor one whose ask was skipped meanwhile
+    set_asks(spencer, [["fxC", "Deadmines", ["randy_mcgee"]], ["fxD", "Stockade", ["kylie_pike"]]])
+    spencer.lua("Greenfields.PugsUI:Present(Greenfields.cdb.pugs.asks[1])")
+    fx.advance(0.5)
+    spencer.lua("Greenfields.PugsUI:Present(Greenfields.cdb.pugs.asks[2])")
+    fx.advance(0.5)
+    spencer.lua("Greenfields.Pugs:Drop('fxD')")
+    click(spencer, PR + ".later")
+    fx.advance(7)
+    check("ui-4: a held card whose ask was skipped stays down", card(spencer)[0] is False, card(spencer))
+    # ui-7: a fight takes the card down with its picks, and it's back after
+    set_asks(spencer, [["fxK", "Deadmines", ["randy_mcgee", "kylie_pike"]]])
+    spencer.lua("Greenfields.PugsUI:Present(Greenfields.cdb.pugs.asks[1])")
+    fx.advance(0.5)
+    click(spencer, PR + ".rows[1].kudos")
+    spencer.Game.SetCombat(True)
+    fx.advance(0.5)
+    down = card(spencer)
+    waits = [a.get("id") for a in lst(ev(spencer, "Greenfields.Pugs:Asks()"))]
+    fx.advance(6)
+    mid = card(spencer)[0]
+    spencer.Game.SetCombat(False)
+    fx.advance(6)
+    check("ui-7: a fight takes the card down (not a Later), the ask waits", down[0] is False and waits == ["fxK"]
+          and not (tbl((lst(ev(spencer, "Greenfields.Pugs:Asks()")) or [{}])[0]).get("later")), (down, waits))
+    check("ui-7: it's back after the fight, with its pick", mid is False and card(spencer) == [True, "fxK"]
+          and ev(spencer, PR + ".rows[1].vote") == 1, (mid, card(spencer), ev(spencer, PR + ".rows[1].vote")))
+    tl = hover(spencer, PR + ".good")
+    check("ui-12: Kudos all says it's everyone on this card", "Kudos to everyone on this card you haven't picked, then done." in tl, tl)
+    spencer.lua("Greenfields.Pugs:Drop('fxK') GreenfieldsPugPrompt:Hide()")
+    fx.advance(1)
+
+    # --- logic-4 (D10): back in the same group after a crash longer than OUT_GRACE: the run goes on -----------------
+    fx.set_group("party", ["Spencer", "Bazza", "Randy McGee"], "Spencer")
+    fx.advance(3)
+    for c in (spencer, bazza):
+        c.Game.EnterInstance(c.rt.execute("return " + L(DM)))
+    fx.advance(700)
+    started = ev(spencer, "Greenfields.Pugs.session.started")
+    secs0 = tbl(ev(spencer, "Greenfields.Pugs.session.members.randy_mcgee")).get("secs") or 0
+    mute0 = spencer.eval_json("Greenfields.cdb.pugs.met.randy_mcgee.mute")
+    # the last save was ten minutes before the crash (past OUT_GRACE's five)
+    spencer.lua("Greenfields.cdb.pugs.live.at = GetServerTime() - 600")
+    _login = fx.login
+
+    def login_again(nc):
+        for full, rec in fx.pugs.items():
+            nc.Game.AddPlayer(nc.rt.execute("return " + L({k: v for k, v in rec.items() if k not in ("online", "full")})))
+        _login(nc)
+        nc.Game.SetGroup(nc.rt.execute("return " + L(fx.group)))
+        nc.Game.EnterInstance(nc.rt.execute("return " + L(DM)))
+    fx.login = login_again
+    try:
+        reload_client(fx, res, spencer, report=False)
+    finally:
+        fx.login = _login
+    spencer = fx.by_name["Spencer"]
+    spencer.set_scenario("pugs-fixes")
+    fx.advance(70)
+    s = spencer.eval_json("{ Greenfields.Pugs.session.started, (Greenfields.Pugs.session.members.randy_mcgee or {}).secs }")
+    mute = spencer.eval_json("Greenfields.cdb.pugs.met.randy_mcgee and Greenfields.cdb.pugs.met.randy_mcgee.mute")
+    check("logic-4: back in the same group after 10 minutes away: no ask mid-run, nobody muted afresh", lst(ev(spencer, "Greenfields.Pugs:Asks()")) == []
+          and mute == mute0, (ev(spencer, "Greenfields.Pugs:Asks()"), mute0, mute))
+    check("logic-4: the same run picked up, Randy's time kept", started and secs0 > 600 and s and s[0] == started and (s[1] or 0) >= secs0,
+          (started, secs0, s))
+    fx.clear_group()
+    for c in (spencer, bazza):
+        c.Game.LeaveInstance("Westfall")
+    fx.advance(4)
+
+    # --- the whole of it -----------------------------------------------------------------------------------
+    for c in fx.clients:
+        rep = collect_client_report(c)
+        check("fixes: no Lua errors on " + c.name, not rep["errors"] and not rep["addonErrors"], (rep["errors"] + rep["addonErrors"])[:3])
+        check("fixes: nothing blocked or forbidden on " + c.name, not rep["forbidden"], rep["forbidden"][:3])
+        auto = [w for w in rep.get("warnings", []) if "automatic" in json.dumps(w)]
+        check("fixes: no whisper without a click on " + c.name, not auto, auto[:2])
+        ws = [x for x in whispers(c) if x.get("scenario") == "pugs-fixes"]
+        check("fixes: every whisper on %s to a full name, from a click" % c.name, all(" " in (x.get("target") or "") and x.get("hw") for x in ws),
+              [x for x in ws if not (" " in (x.get("target") or "") and x.get("hw"))][:3])
+    return fx
+
+
+def pugs_round2(res, check):
+    """The second round of pug fixes, on three fresh clients (Spencer GM, Bazza officer, Shazza
+    member), past the login settle: whispers with no echo come back "unsure" and are never shared (R1, U1),
+    markers carry their author (R2), the reply wording (R3), settling only after a real login (R4), Ring
+    again means now (R5), the panel's passing causes (U3) and the card's leftovers (R6, U4). Check names
+    start with the item they lock in."""
+    L = to_lua
+    fx = Sim(3, "pugs-round2")
+    fx.boot(stagger=3, settle=130)
+    for c in fx.clients:
+        c.set_scenario("pugs-round2")
+    spencer, bazza, shazza = fx.clients[:3]
+    PR, RP = "GreenfieldsPugPrompt", "GreenfieldsRingPanel"
+
+    def ev(c, expr):
+        return c.eval_json(expr)
+
+    def lst(v):
+        return v if isinstance(v, list) else []
+
+    def hw(c, code):
+        r = c.lua_hw(code)
+        return r[-1] if isinstance(r, tuple) else r
+
+    def click(c, expr, button="LeftButton"):
+        obj = c.rt.eval("function() return %s end" % expr)()
+        return c.MOCK.UserClick(obj, button)
+
+    def strip(s):
+        return re.sub(r"\|c[0-9a-fA-F]{8}|\|r", "", str(s or ""))
+
+    def whispers(c):
+        return [m for m in c.jsonv(c.MOCK.chatLog) if m.get("chatType") == "WHISPER"]
+
+    def sent_to(c, n0):
+        return [m.get("target") for m in whispers(c)[n0:] if not m.get("blocked")]
+
+    def ring(c, ids):
+        return hw(c, "Greenfields.Pugs:Book() local s, why, left, sk = Greenfields.Pugs:Ring(%s) "
+                     "return tostring(s) .. ':' .. tostring(why) .. ':' .. #left .. ':' .. table.concat(sk or {}, ',')" % L(ids))
+
+    def rate(c, x, v=1):
+        return c.eval_json("{Greenfields.Pugs:Rate(%s, %s)}" % (L(x), L(v)))
+
+    def cands(c):
+        return lst(c.eval_json("(function() local o = {} for _, e in ipairs(Greenfields.Pugs:RingCandidates({})) do o[#o + 1] = e.id end "
+                               "return o end)()"))
+
+    def counts(c, i):
+        return c.eval_json("(function() local e = Greenfields.Pugs:Get(%s) return e and e.n or 0 end)()" % L(i))
+
+    def all_counts(i):
+        return [counts(c, i) for c in fx.clients]
+
+    def status(c, i):
+        return c.eval_json("Greenfields.Pugs:RingStatus(%s)" % L(i))
+
+    def has(c, table, i):
+        return c.eval_json("GreenfieldsDB.pugs.%s[%s] ~= nil" % (table, L(i)))
+
+    def ticked(c):
+        return lst(c.eval_json("GreenfieldsRingPanel:Ticked()"))
+
+    def note(c):
+        return strip(c.eval_json(RP + ".note:GetText()"))
+
+    def panel_row(c, i):
+        return c.eval_json("(function() for n, r in ipairs(GreenfieldsRingPanel.rows) do if r:IsShown() and r.item and r.item.id == %s "
+                           "then return n end end end)()" % L(i))
+
+    def panel_status(c, i):
+        return strip(c.eval_json("(function() for _, r in ipairs(GreenfieldsRingPanel.rows) do if r:IsShown() and r.item and r.item.id == %s "
+                                 "then return r.status:GetText() end end end)()" % L(i)))
+
+    def tick_row(c, i):
+        # the officer clicks the row's tick box (it does nothing when the row can't be ticked)
+        n = panel_row(c, i)
+        if n:
+            click(c, RP + ".rows[%d].tick" % n)
+            fx.advance(0.1)
+        return i in ticked(c)
+
+    def tips(c, expr):
+        obj = c.rt.eval("function() return %s end" % expr)()
+        c.Game.CursorTo(obj)
+        c.MOCK.UserEnter(obj)
+        t = " / ".join(strip(x) for x in lst(c.eval_json(
+            "(function() local o = {} for i = 1, GameTooltip:NumLines() do local l = _G['GameTooltipTextLeft' .. i] "
+            "o[#o + 1] = (l and l:GetText()) or '' end return o end)()")))
+        c.MOCK.UserLeave(obj)
+        c.lua("GameTooltip:Hide()")
+        return t
+
+    def pugs_timers(c):
+        # live C_Timer handles that Pugs.lua or PugsUI.lua asked for
+        return c.rt.eval("function(M) local n = 0 for _, t in ipairs(M.timers) do if not (t.handle and t.handle._cancelled) "
+                         "and t.where and t.where:find('Pugs') then n = n + 1 end end return n end")(c.MOCK)
+
+    def listen(c):
+        c.lua("local ev = {} rawset(_G, 'FxR2', ev) Greenfields:On('GF_PUG_RING', function(id, s, d, cause) "
+              "ev[#ev + 1] = tostring(id) .. ':' .. tostring(s) .. (type(d) == 'table' and (':' .. table.concat(d, ',')) or '') "
+              ".. (cause ~= nil and (':' .. tostring(cause)) or '') end)")
+
+    def ring_events(c, since=0):
+        return [str(x) for x in lst(c.eval_json("rawget(_G, 'FxR2')"))[since:]]
+
+    def wipe():
+        # this session's ring word and everyone's stamps back to nothing, past any echo look still to come
+        fx.advance(9)
+        for c in fx.clients:
+            c.lua("local p, P = GreenfieldsDB.pugs, Greenfields.Pugs p.rang, p.replied, p.noRing, p.saidNo, p.bounced, p.log = {}, {}, {}, {}, {}, {} "
+                  "P.ring.live, P.ring.undone, P.ring.batches, P.ring.blocked = {}, {}, {}, false P.T.RING_BATCH = 5 P:Invalidate()")
+        fx.advance(1)
+
+    def no_inform(drop):
+        # the server's echo of my whisper (CHAT_MSG_WHISPER_INFORM) never comes for the names in `drop`
+        real = fx.chat_to
+
+        def fake(clients, event, *a):
+            tgt = a[1].decode() if isinstance(a[1], bytes) else str(a[1])
+            if event == "CHAT_MSG_WHISPER_INFORM" and tgt in drop:
+                return None
+            return real(clients, event, *a)
+        fx.chat_to = fake
+        return real
+
+    def open_panel(c, tick):
+        c.lua("Greenfields.PugsUI:OpenRing()")
+        fx.advance(0.5)
+        c.lua("local t = {} for _, id in ipairs(...) do t[id] = true end GreenfieldsRingPanel.ticked = t GreenfieldsRingPanel:Refresh()",
+              c.rt.execute("return " + L(tick)))
+
+    def seed_met(c, fulls):
+        recs = {}
+        for full in fulls:
+            w = fx.world[full]
+            recs[full.lower().replace(" ", "_")] = {"n": full, "c": w["class"], "r": w["race"], "l": w["level"], "g": w["guid"],
+                                                    "z": "Deadmines", "secs": 900, "runs": 1}
+        c.lua("local m, t = Greenfields.cdb.pugs.met, GetServerTime() for id, r in pairs(...) do r.first, r.last, r.seen = t - 3600, t, t m[id] = r end",
+              c.rt.execute("return " + L(recs)))
+
+    for c in fx.clients:
+        listen(c)
+    BOOK = [("Randy", "McGee", "ROGUE", "Human"), ("Kylie", "Pike", "PRIEST", "Dwarf"), ("Mick", "Dundee", "WARRIOR", "Dwarf"),
+            ("Kev", "Bloggs", "SHAMAN", "Dwarf"), ("Narelle", "Fox", "HUNTER", "Dwarf"), ("Narelle", "Kerr", "ROGUE", "Human"),
+            ("Trev", "Swift", "MAGE", "Gnome"), ("Shaz", "Dunn", "DRUID", "NightElf"), ("Wayne", "Kerr", "HUNTER", "NightElf")]
+    for f, s, cl, r in BOOK:
+        fx.add_pug(f, s, cl, r, 60)
+    fulls = [f + " " + s for f, s, *_ in BOOK]
+    ids = [x.lower().replace(" ", "_") for x in fulls]
+    full_of = dict(zip(ids, fulls))
+    for c in fx.clients:
+        seed_met(c, fulls)
+    refused = [(c.name, full, rate(c, full)) for c in fx.clients for full in fulls]
+    refused = [x for x in refused if x[2] != [True]]
+    fx.advance(15)
+    check("round2: settled, everyone's rated everyone, three votes each everywhere",
+          not refused and all(all_counts(i) == [3, 3, 3] for i in ids), (refused[:3], all_counts("randy_mcgee")))
+
+    # --- R1 / U1: one whisper a click gets out, the other four never echo back -----------------------------
+    wipe()
+    five = ["randy_mcgee", "kylie_pike", "mick_dundee", "narelle_fox", "shaz_dunn"]
+    open_panel(spencer, five)
+    log0 = ev(spencer, "#GreenfieldsDB.pugs.log")
+    e0 = len(ring_events(spencer))
+    spencer.Game.BlockChat("WHISPER", spencer.rt.execute("return { silent = true, perClick = 1 }"))
+    n0 = len(whispers(spencer))
+    click(spencer, RP + ".send")
+    fx.advance(0.2)
+    # the busiest Pugs gets: two looks, a share, the panel's refresh and the scan loop all waiting
+    held = pugs_timers(spencer)
+    fx.advance(3.8)
+    went = sent_to(spencer, n0)
+    wid = went[0].lower().replace(" ", "_") if len(went) == 1 else None
+    others = [i for i in five if i != wid]
+    at4 = [status(spencer, i) for i in others]
+    check("timers: everything Pugs is waiting on shares one live C_Timer", held == 1, held)
+    fx.advance(5)
+    spencer.Game.BlockChat("WHISPER", False)
+    evs = ring_events(spencer, e0)
+    check("R1: perClick 1, five ticked: one went, got there, and every client hears it", wid in five and len(whispers(spencer)) - n0 == 5
+          and status(spencer, wid) == "got" and all(has(c, "rang", wid) for c in fx.clients), (went, wid and status(spencer, wid)))
+    check("R1: the other four are still 'sent' at 4 s (the 3 s look only drops the batch to one)", at4 == ["sent"] * 4
+          and ev(spencer, "Greenfields.Pugs.T.RING_BATCH") == 1, at4)
+    check("R1: by 8 s the four are 'unsure'", [status(spencer, i) for i in others] == ["unsure"] * 4, [status(spencer, i) for i in others])
+    check("R1: unsure: unstamped on every client", not any(has(c, "rang", i) for c in fx.clients for i in others),
+          [(c.name, i) for c in fx.clients for i in others if has(c, "rang", i)])
+    check("R1: unsure: the cap's given back (only the one that went counts)", ev(spencer, "#GreenfieldsDB.pugs.log") == log0 + 1,
+          (log0, ev(spencer, "#GreenfieldsDB.pugs.log")))
+    check("R1: GF_PUG_RING (id, unsure) for each, then (nil, undone, ids, quiet)", all(i + ":unsure" in evs for i in others)
+          and any(x.startswith("nil:undone:") and x.endswith(":quiet") and all(i in x for i in others) for x in evs), evs)
+    check("R1: unsure ones are still Pug finder candidates", set(others) <= set(cands(spencer)) and set(others) <= set(cands(bazza)),
+          (cands(spencer), cands(bazza)))
+    check("U1: quiet: the four are left unticked", not (set(others) & set(ticked(spencer))), ticked(spencer))
+    st = panel_status(spencer, others[0])
+    check("U1: quiet: the row says unconfirmed", "Unconfirmed. It may not have sent." in st, st)
+    check("U1: quiet: the result line says how many and what to do", "4 unconfirmed. Tick them again to retry." in note(spencer),
+          note(spencer))
+    n1 = len(whispers(spencer))
+    click(spencer, RP + ".send")
+    fx.advance(1)
+    check("U1: a second Send whispers none of them (nobody ticked them)", len(whispers(spencer)) == n1, sent_to(spencer, n1))
+    check("U1: unsure rows are tickable by hand", tick_row(spencer, others[0]) and ticked(spencer) == [others[0]], ticked(spencer))
+    click(spencer, RP + ".send")
+    fx.advance(9)
+    check("U1: and Send then whispers just that one, once", sent_to(spencer, n1) == [full_of[others[0]]], sent_to(spencer, n1))
+    check("R1: the echo this time: got, shared, and in the cap", status(spencer, others[0]) == "got" and has(bazza, "rang", others[0])
+          and ev(spencer, "#GreenfieldsDB.pugs.log") == log0 + 2, (status(spencer, others[0]), ev(spencer, "#GreenfieldsDB.pugs.log")))
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+
+    # --- R1 / U1: a lone whisper whose echo never comes; then it comes late -----------------------------------
+    wipe()
+    open_panel(spencer, ["kylie_pike"])
+    log0 = ev(spencer, "#GreenfieldsDB.pugs.log")
+    real = no_inform({"Kylie Pike"})
+    try:
+        n0 = len(whispers(spencer))
+        click(spencer, RP + ".send")
+        fx.advance(9)
+        s9 = status(spencer, "kylie_pike")
+        t9 = ticked(spencer)
+        fx.advance(30)
+        spencer.lua("GreenfieldsRingPanel:Refresh()")
+        fx.advance(0.5)
+        t40 = ticked(spencer)
+    finally:
+        fx.chat_to = real
+    check("R1: no echo for a lone whisper: unsure, not shared, cap given back", s9 == "unsure"
+          and not any(has(c, "rang", "kylie_pike") for c in fx.clients) and ev(spencer, "#GreenfieldsDB.pugs.log") == log0,
+          (s9, ev(spencer, "#GreenfieldsDB.pugs.log")))
+    check("U1: never ticked again by itself", t9 == [] and t40 == [], (t9, t40))
+    check("U1: and never whispered twice", sent_to(spencer, n0) == ["Kylie Pike"], sent_to(spencer, n0))
+    fx.chat_to([spencer], "CHAT_MSG_WHISPER_INFORM", "Hi Kylie".encode(), "Kylie Pike")
+    fx.advance(2)
+    check("R1: the late echo re-stamps it, puts it in the cap and shares it", status(spencer, "kylie_pike") == "got"
+          and has(spencer, "rang", "kylie_pike") and has(bazza, "rang", "kylie_pike") and has(shazza, "rang", "kylie_pike")
+          and ev(spencer, "#GreenfieldsDB.pugs.log") == log0 + 1, (status(spencer, "kylie_pike"), ev(spencer, "#GreenfieldsDB.pugs.log")))
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+
+    # --- R1 / U1: a real block takes back at once and ticks them again -------------------------------------------
+    wipe()
+    open_panel(spencer, ["trev_swift", "wayne_kerr"])
+    e0 = len(ring_events(spencer))
+    spencer.Game.BlockChat("WHISPER", True)
+    n0 = len(whispers(spencer))
+    click(spencer, RP + ".send")
+    fx.advance(1)
+    spencer.Game.BlockChat("WHISPER", False)
+    evs1 = ring_events(spencer, e0)
+    check("R1: a real block: taken back at once, cause blocked", any(x.startswith("nil:undone:") and x.endswith(":blocked") for x in evs1)
+          and status(spencer, "trev_swift") is None and not has(spencer, "rang", "trev_swift"), evs1)
+    check("U1: blocked: both ticked again, and it says so", {"trev_swift", "wayne_kerr"} <= set(ticked(spencer))
+          and "2 didn't go through. One at a time from here." in note(spencer), (ticked(spencer), note(spencer)))
+    fx.advance(9)
+    check("R1: blocked: nothing more happens at the echo look", not any(":unsure" in x for x in ring_events(spencer, e0))
+          and sent_to(spencer, n0) == [], ring_events(spencer, e0))
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+
+    # --- R3: the reply wording, every example, and what a reply does ---------------------------------------------
+    table = [("yes", ["yes", "y", "yep no dramas", "sure, no problem", "no probs, inv me", "keen! no gear yet but", "omw, no rush",
+                      "no dramas", "no worries", "nah yeah", "ok", "busy till 8 but keen", "yeah inv", "1", "+", "sweet", "np",
+                      "yeah mate inv", "dont stop me now im keen", "stop it lol keen"]),
+             ("no", ["nah", "no thanks", "nah busy tonight", "yeah nah", "nah see ya", "nah sweet, next time",
+                     "nah no worries maybe next week", "no worries maybe next week", "yeah next week", "ok but next week",
+                     "not tonight sorry", "nope", "nah ok", "maybe later", "ye nah", "yea nah", "can't tonight, keen next week",
+                     "im keen but cant tonight", "naw", "never"]),
+             ("stop", ["stop whispering me", "not interested", "piss off", "ok stop", "yeah nah, piss off", "don't whisper me"]),
+             ("nil", ["who is this", "what raid?", "lol", "not sure", "maybe", "no idea what raid", "dunno", "stopped by 10",
+                      "invited?", "10 mins"])]
+    phrases = [p for _, ps in table for p in ps]
+    got = lst(spencer.eval_json("(function(l) local o = {} for i, s in ipairs(l) do o[i] = Greenfields.Pugs.ReplyKind(s) or 'nil' end "
+                                "return o end)(%s)" % L(phrases)))
+    got = dict(zip(phrases, got))
+    wrong = {p: got.get(p) for want, ps in table for p in ps if got.get(p) != want}
+    check("R3: ReplyKind: every example in the table", not wrong and len(got) == len(phrases), wrong)
+    cl = lst(spencer.eval_json("(function(l) local o = {} for i, s in ipairs(l) do o[i] = { Greenfields.Pugs.Classify(s) } end "
+                               "return o end)(%s)" % L(["ok stop", "nah see ya", "yeah inv", "lol"])))
+    check("R3: Classify: a yes is a yes; a no and a stop are a no; nothing's neither",
+          cl == [[False, True], [False, True], [True, False], [False, False]], cl)
+    wipe()
+    four = ["randy_mcgee", "kylie_pike", "mick_dundee", "kev_bloggs"]
+    r = ring(spencer, four)
+    fx.advance(1.5)
+    for i, text in zip(four, ["ok stop", "nah see ya", "busy till 8 but keen", "who is this"]):
+        fx.pug_whisper(spencer, full_of[i], text)
+    fx.advance(3)
+    check("R3: onWhisper: 'ok stop' is Don't whisper, and the guild's told", r == "4:nil:0:" and has(spencer, "noRing", "randy_mcgee")
+          and has(bazza, "noRing", "randy_mcgee") and has(shazza, "noRing", "randy_mcgee"), r)
+    check("R3: onWhisper: 'nah see ya' is a said-no, and the guild's told", has(spencer, "saidNo", "kylie_pike") and has(bazza, "saidNo", "kylie_pike")
+          and not has(bazza, "noRing", "kylie_pike"))
+    check("R3: onWhisper: 'busy till 8 but keen' is a yes", status(spencer, "mick_dundee") == "keen" and not has(bazza, "saidNo", "mick_dundee"),
+          status(spencer, "mick_dundee"))
+    check("R3: onWhisper: 'who is this' is just a reply", status(spencer, "kev_bloggs") == "replied" and not has(bazza, "saidNo", "kev_bloggs")
+          and not has(bazza, "noRing", "kev_bloggs"), status(spencer, "kev_bloggs"))
+
+    # --- R5: Allow whispers means now, on every client -------------------------------------------------------------
+    bazza.lua("local p, t = GreenfieldsDB.pugs, GetServerTime() p.noRing.kylie_pike = t p.replied.kylie_pike = { t = t, text = 'nah' } "
+              "Greenfields.Pugs:Invalidate()")
+    four_on = [has(bazza, k, "kylie_pike") for k in ("noRing", "saidNo", "replied", "rang")]
+    r = spencer.eval_json("{Greenfields.Pugs:RingAgain('kylie_pike')}")
+    fx.advance(2)
+    four_off = [has(bazza, k, "kylie_pike") for k in ("noRing", "saidNo", "replied", "rang")]
+    check("R5: Spencer's Allow whispers clears Don't whisper, said no, the reply and the sent stamp on Bazza", r == [True]
+          and four_on == [True] * 4 and four_off == [False] * 4, (four_on, four_off))
+    check("R5: and on Spencer, straight away", status(spencer, "kylie_pike") is None
+          and not any(has(spencer, k, "kylie_pike") for k in ("noRing", "saidNo", "replied", "rang")), status(spencer, "kylie_pike"))
+    n0 = len(whispers(bazza))
+    r = ring(bazza, ["kylie_pike"])
+    fx.advance(1)
+    check("R5: then Bazza's Ring sends to her", r == "1:nil:0:" and sent_to(bazza, n0) == ["Kylie Pike"], (r, sent_to(bazza, n0)))
+
+    # --- U3: a pug who joins my group, then leaves, can be ticked again ---------------------------------------
+    wipe()
+    open_panel(spencer, ["trev_swift"])
+    fx.set_group("party", ["Spencer", "Trev Swift"], "Spencer")
+    fx.advance(4)
+    in_grp = [ticked(spencer), tick_row(spencer, "trev_swift"), spencer.eval_json(RP + ".canTick.trev_swift")]
+    fx.clear_group()
+    fx.advance(4)
+    after = ticked(spencer)
+    check("U3: in my group: unticked, can't be ticked, but kept", in_grp[0] == [] and in_grp[1] is False and in_grp[2] is True, in_grp)
+    check("U3: left the group: not ticked behind my back, but tickable again", after == [] and tick_row(spencer, "trev_swift"),
+          (after, ticked(spencer)))
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+
+    # --- R2: markers carry their author ------------------------------------------------------------------------------
+    r1 = shazza.eval_json("{Greenfields.Store:Put('pugs', '!clear:randy_mcgee:Bazza', { t = GetServerTime() })}")
+    r2 = shazza.eval_json("{Greenfields.Store:Put('pugs', '!clear:randy_mcgee:Shazza', { t = GetServerTime() })}")
+    fx.advance(10)
+    held = [c.eval_json("Greenfields.Store:Get('pugs', '!clear:randy_mcgee:Shazza') ~= nil") for c in fx.clients]
+    check("R2: a member can't write a marker in an officer's name", lst(r1)[:1] == [False]
+          and not any(c.eval_json("Greenfields.Store:Get('pugs', '!clear:randy_mcgee:Bazza') ~= nil") for c in fx.clients), r1)
+    check("R2: a member's own marker is stored everywhere and counts for nothing", r2 == [True] and held == [True] * 3
+          and all_counts("randy_mcgee") == [3, 3, 3], (r2, held, all_counts("randy_mcgee")))
+    r3 = bazza.eval_json("{Greenfields.Pugs:Clear('randy_mcgee')}")
+    fx.advance(10)
+    check("R2: an officer's marker clears Randy on every client", r3 == [True] and all_counts("randy_mcgee") == [0, 0, 0]
+          and all(c.eval_json("Greenfields.Store:Get('pugs', '!clear:randy_mcgee:Bazza') ~= nil") for c in fx.clients),
+          (r3, all_counts("randy_mcgee")))
+    vd = [spencer.eval_json("Greenfields.Pugs.ValidDoc(%s, { t = GetServerTime() })" % L(x))
+          for x in ("!clear:randy_mcgee", "!voter:bazza_greenfield", "!clear:randy_mcgee:Bazza", "!voter:bazza_greenfield:Bazza")]
+    check("R2: the old two-part marker ids are invalid", vd == [False, False, True, True], vd)
+    fx.advance(30)
+    dg = [str(c.eval_json("(function() local d = Greenfields.Store:Digest('pugs') return d[1] .. '/' .. d[2] .. '/' .. d[3] end)()"))
+          for c in fx.clients]
+    check("R2: every client's pugs digest agrees", len(set(dg)) == 1, dg)
+
+    # --- R6 / U4: Kudos all on a six pug card rates the four shown; two wait on the tab ------------------------------
+    six = ["narelle_kerr", "trev_swift", "shaz_dunn", "wayne_kerr", "narelle_fox", "mick_dundee"]
+    for i in six:
+        spencer.lua("Greenfields.Pugs:Retract(%s)" % L(i))
+    fx.advance(1)
+    c0 = {i: counts(spencer, i) for i in six}
+    spencer.lua("Greenfields.cdb.pugs.asks = {} table.insert(Greenfields.cdb.pugs.asks, { id = 'r2six', t = GetServerTime(), "
+                "z = 'Hyjal Summit', secs = 9000, pugs = %s, people = {} }) Greenfields.Pugs:Invalidate()" % L(six))
+    spencer.lua("Greenfields.PugsUI:Present(Greenfields.Pugs:Asks()[1])")
+    fx.advance(1)
+    rows = lst(spencer.eval_json("(function() local o = {} for _, r in ipairs(GreenfieldsPugPrompt.rows) do "
+                                 "if r:IsShown() then o[#o + 1] = r.id end end return o end)()"))
+    more = strip(spencer.eval_json(PR + ".more:IsShown() and " + PR + ".more.label:GetText()"))
+    gt = tips(spencer, PR + ".good")
+    click(spencer, PR + ".good")
+    fx.advance(3)
+    shown, rest = rows, [i for i in six if i not in rows]
+    c1 = {i: counts(spencer, i) for i in six}
+    asks = lst(spencer.eval_json("Greenfields.Pugs:Asks()"))
+    check("U4: the card shows four and says the other two wait", len(shown) == 4 and more == "+2 more wait on the Pugs tab"
+          and "The other 2 wait on the Pugs tab." in gt, (shown, more, gt))
+    check("R6: Kudos all rates the four on the card", all(c1[i] == c0[i] + 1 for i in shown), (c0, c1))
+    check("R6: and leaves the two off the card unrated", len(rest) == 2 and all(c1[i] == c0[i] for i in rest), (c0, c1))
+    check("R6: the ask stays with just those two", len(asks) == 1 and sorted(lst((asks[0] or {}).get("pugs"))) == sorted(rest), asks)
+    fx.advance(10)
+    check("U4: and the card doesn't pop back up", not spencer.eval_json(PR + ":IsShown()"))
+
+    # --- N1: someone on the card gets rated from the tab while it's up: the two off the card still wait ---------------
+    for i in six:
+        spencer.lua("Greenfields.Pugs:Retract(%s)" % L(i))
+    fx.advance(1)
+    spencer.lua("Greenfields.cdb.pugs.asks = {} table.insert(Greenfields.cdb.pugs.asks, { id = 'r2six2', t = GetServerTime(), "
+                "z = 'Hyjal Summit', secs = 9000, pugs = %s, people = {} }) Greenfields.Pugs:Invalidate()" % L(six))
+    spencer.lua("Greenfields.PugsUI:Present(Greenfields.Pugs:Asks()[1])")
+    fx.advance(1)
+    rows2 = lst(spencer.eval_json("(function() local o = {} for _, r in ipairs(GreenfieldsPugPrompt.rows) do "
+                                  "if r:IsShown() then o[#o + 1] = r.id end end return o end)()"))
+    off2 = [i for i in six if i not in rows2]
+    rr = rate(spencer, rows2[0] if rows2 else "nobody")
+    fx.advance(1)
+    more2 = strip(spencer.eval_json(PR + ".more:IsShown() and " + PR + ".more.label:GetText()"))
+    click(spencer, PR + ".good")
+    fx.advance(3)
+    asks2 = lst(spencer.eval_json("Greenfields.Pugs:Asks()"))
+    check("N1: one on the card rated from the tab meanwhile: Kudos all still leaves the two off the card waiting",
+          lst(rr)[:1] == [True] and len(off2) == 2 and more2 == "+2 more wait on the Pugs tab" and len(asks2) == 1
+          and sorted(lst((asks2[0] or {}).get("pugs"))) == sorted(off2), (rr, rows2, more2, asks2))
+    spencer.lua("Greenfields.cdb.pugs.asks = {} Greenfields.Pugs:Invalidate()")
+
+    # --- N2: an officer's Allow whispers lands while my whisper to them still waits on its echo: the echo still counts ---
+    wipe()
+    log0 = ev(spencer, "#GreenfieldsDB.pugs.log")
+    real = no_inform({"Kev Bloggs"})
+    try:
+        r = ring(spencer, ["kev_bloggs"])
+        fx.advance(1)
+        ra = bazza.eval_json("{Greenfields.Pugs:RingAgain('kev_bloggs')}")
+        fx.advance(2)
+        mid = status(spencer, "kev_bloggs")
+    finally:
+        fx.chat_to = real
+    fx.chat_to([spencer], "CHAT_MSG_WHISPER_INFORM", "Hi Kev".encode(), "Kev Bloggs")
+    fx.advance(2)
+    check("N2: an Allow whispers mid-echo leaves my waiting whisper be, and the echo still lands", str(r).startswith("1:")
+          and ra == [True] and mid == "sent" and status(spencer, "kev_bloggs") == "got"
+          and ev(spencer, "#GreenfieldsDB.pugs.log") == log0 + 1, (r, ra, mid, status(spencer, "kev_bloggs"),
+                                                                     ev(spencer, "#GreenfieldsDB.pugs.log"), log0))
+    fx.advance(10)
+
+    # --- R4: a /reload doesn't settle; a real login does ----------------------------------------------------------------
+    def relogin(c, ui_reload):
+        _login = fx.login
+
+        def login_again(nc, **kw):
+            for full, rec in fx.pugs.items():
+                nc.Game.AddPlayer(nc.rt.execute("return " + L({k: v for k, v in rec.items() if k not in ("online", "full")})))
+            _login(nc, **kw)
+        fx.login = login_again
+        try:
+            reload_client(fx, res, c, report=False, ui_reload=ui_reload)
+        finally:
+            fx.login = _login
+        nc = fx.by_name[c.name]
+        nc.set_scenario("pugs-round2")
+        return nc
+
+    shazza = relogin(shazza, True)
+    s1 = ev(shazza, "Greenfields.Pugs:Settling()")
+    r = rate(shazza, "Wayne Kerr", -1)
+    check("R4: after a /reload: not settling, and Rate works", s1 is False and r == [True], (s1, r))
+    shazza = relogin(shazza, False)
+    s2 = ev(shazza, "Greenfields.Pugs:Settling()")
+    r = rate(shazza, "Wayne Kerr", 1)
+    fx.advance(100)
+    s3 = ev(shazza, "Greenfields.Pugs:Settling()")
+    check("R4: after a real login: settling for two minutes, and Rate waits", s2 is True and r == [False, "settling"] and s3 is False,
+          (s2, r, s3))
+
+    # --- the whole of it ------------------------------------------------------------------------------------------------
+    for c in fx.clients:
+        rep = collect_client_report(c)
+        check("round2: no Lua errors on " + c.name, not rep["errors"] and not rep["addonErrors"], (rep["errors"] + rep["addonErrors"])[:3])
+        check("round2: nothing blocked or forbidden on " + c.name, not rep["forbidden"], rep["forbidden"][:3])
+        ws = [x for x in whispers(c) if x.get("scenario") == "pugs-round2"]
+        check("round2: every whisper on %s to a full name, from a click" % c.name,
+              all(" " in (x.get("target") or "") and x.get("hw") for x in ws),
+              [x for x in ws if not (" " in (x.get("target") or "") and x.get("hw"))][:3])
+    return fx
+
+
+def scenario_pugs(res, render_dir):
+    """Pugs (Modules/Pugs.lua, Modules/PugsUI.lua and the Residents page's tab for them): who counts
+    as a pug, the ask after ten minutes together, Kudos and Pleb landing in the shared book, the stars
+    everyone works out the same, officers' markers, the Pug finder (whispers only from a click, to full
+    names, a few at a time), replies, invites, the tooltip and the right-click menu, and the Residents
+    tab still working beside it. Renders the tab, the rating card and the Pug finder (run with
+    GF_RENDER_SCALE=1.33 to see them at Spencer's size). A failed check fails the run."""
+    sc = res.scenario("pugs")
+    t0 = time.time()
+
+    def check(name, ok, got=None):
+        sc["checks"].append({"name": name, "ok": bool(ok), "got": got})
+        if not ok:
+            sc["status"] = "fail"
+            sc["notes"].append(name)
+            res.harness_failures.append("pugs: %s (got %r)" % (name, got))
+
+    L = to_lua
+    sim = Sim(3, "pugs")
+    sim.boot(stagger=3, settle=60)
+    for c in sim.clients:
+        c.set_scenario("pugs")
+    spencer, bazza, shazza = sim.clients[:3]      # Spencer's GM, Bazza's an officer, Shazza's a member
+    scene_dir = None
+    if render_dir:
+        scene_dir = os.path.join(render_dir, "scenes")
+        os.makedirs(scene_dir, exist_ok=True)
+
+    PAGE = "Greenfields.UI.pages.roster.frame"
+    V = PAGE + ".views.pugs"
+    PR, RP = "GreenfieldsPugPrompt", "GreenfieldsRingPanel"
+    DM = {"name": "Deadmines", "type": "party", "difficultyID": 1, "difficultyName": "Normal", "maxPlayers": 5,
+          "instanceID": 36, "groupSize": 5}
+    WSG = {"name": "Warsong Gulch", "type": "pvp", "difficultyID": 0, "difficultyName": "", "maxPlayers": 10,
+           "instanceID": 489, "groupSize": 10}
+
+    def ev(c, expr):
+        return c.eval_json(expr)
+
+    def tbl(v):
+        return v if isinstance(v, dict) else {}
+
+    def lst(v):
+        return v if isinstance(v, list) else []
+
+    def members(c):
+        return tbl(c.eval_json("Greenfields.Pugs.session.members"))
+
+    def asks(c):
+        return lst(c.eval_json("Greenfields.Pugs:Asks()"))
+
+    def entry(c, x):
+        e = c.eval_json("Greenfields.Pugs:Get(%s)" % L(x))
+        return e if isinstance(e, dict) else None
+
+    def rate(c, x, v, *tags):
+        mask = ("Greenfields.Pugs:TagMask(%s)" % ", ".join(L(t) for t in tags)) if tags else "nil"
+        return c.eval_json("{Greenfields.Pugs:Rate(%s, %s, %s)}" % (L(x), L(v), mask))
+
+    def shown(c, expr):
+        return c.eval_json("(function() local f = %s return f ~= nil and f:IsVisible() and true or false end)()" % expr)
+
+    def page_tab(c):
+        return c.eval_json(PAGE + " and " + PAGE + ".tab")
+
+    def render(c, name, crop=MAIN_FRAME):
+        if not scene_dir:
+            return
+        sp = os.path.join(scene_dir, name + ".json")
+        queue_render(res, c, export_scene(c, sp), sp, os.path.join(render_dir, name + ".png"), crop_frame=crop)
+
+    def layout_issues(c):
+        c.MOCK.CheckLayout()
+        return collect_client_report(c).get("layoutIssues") or []
+
+    def whispers(c):
+        return [m for m in c.jsonv(c.MOCK.chatLog) if m.get("chatType") == "WHISPER"]
+
+    def shrink(c, **kw):
+        c.lua("local T = Greenfields.Pugs.T " + " ".join("T.%s = %s" % (k, L(v)) for k, v in kw.items()))
+
+    def group(names, leader="Spencer", kind="party", inst=None, clients=None):
+        sim.set_group(kind, names, leader)
+        sim.advance(3)
+        if inst:
+            for c in (clients or []):
+                c.Game.EnterInstance(c.rt.execute("return " + L(inst)))
+
+    def leave(clients=()):
+        sim.clear_group()
+        for c in clients:
+            c.Game.LeaveInstance("Westfall")
+        sim.advance(4)
+
+    def prompt_rows(c):
+        return lst(c.eval_json("(function() local o = {} for _, r in ipairs(GreenfieldsPugPrompt.rows) do "
+                               "if r:IsShown() then o[#o + 1] = r.id end end return o end)()"))
+
+    def prompt_row(c, pid):
+        rows = prompt_rows(c)
+        return rows.index(pid) + 1 if pid in rows else None
+
+    def click(c, expr, button="LeftButton"):
+        obj = c.rt.eval("function() return %s end" % expr)()
+        return c.MOCK.UserClick(obj, button)
+
+    def toasts(c):
+        return lst(c.eval_json("rawget(_G, 'Greenfields_PugToasts')"))
+
+    def listen(c):
+        # every toast and every Pugs event, written down for the checks
+        c.lua("local n, f = {}, {} rawset(_G, 'Greenfields_PugToasts', n) rawset(_G, 'Greenfields_PugToastFns', f) "
+              "local UI = Greenfields.UI local o = UI.Toast "
+              "UI.Toast = function(s, t) n[#n + 1] = { title = t.title, text = t.text } f[#n] = t.onClick return o(s, t) end "
+              "local ev = {} rawset(_G, 'Greenfields_PugEvents', ev) "
+              "for _, e in ipairs({ 'GF_PUGS_CHANGED', 'GF_PUG_ASK', 'GF_PUG_REPLIED', 'GF_PUG_RING' }) do "
+              "Greenfields:On(e, function() ev[e] = (ev[e] or 0) + 1 end) end")
+
+    def tip_lines(c):
+        return [re.sub(r"\|c[0-9a-fA-F]{8}|\|r", "", str(x)) for x in lst(c.eval_json(
+            "(function() local o = {} for i = 1, GameTooltip:NumLines() do local l = _G['GameTooltipTextLeft' .. i] "
+            "local r = _G['GameTooltipTextRight' .. i] o[#o + 1] = ((l and l:GetText()) or '') .. ' | ' .. ((r and r:IsShown() "
+            "and r:GetText()) or '') end return o end)()"))]
+
+    def hw(c, code):
+        # as a click: what the snippet returned (lua_hw hands back the call's ok first)
+        r = c.lua_hw(code)
+        return r[-1] if isinstance(r, tuple) else r
+
+    def slash(c, msg):
+        # typed in the chat box: a keypress, and the command itself runs a tick later
+        c.MOCK.HardwareCall("/gf " + msg, c.G.SlashCmdList.GREENFIELDS, msg)
+        sim.advance(0.2)
+
+    def token_of(c, full):
+        return c.eval_json("(function() for _, u in ipairs({'party1', 'party2', 'party3', 'party4'}) do local n, s = UnitFullName(u) "
+                           "if n and (n .. ' ' .. tostring(s)) == %s then return u end end end)()" % L(full))
+
+    def texts_under(c, expr):
+        return [str(x) for x in lst(c.eval_json(
+            "(function() local out = {} local function walk(f) for _, r in ipairs({ f:GetRegions() }) do "
+            "if r.GetObjectType and r:GetObjectType() == 'FontString' and r:GetText() then out[#out + 1] = r:GetText() end end "
+            "for _, k in ipairs({ f:GetChildren() }) do walk(k) end end walk(%s) return out end)()" % expr))]
+
+    for c in sim.clients:
+        listen(c)
+
+    # --- the contract and the words ------------------------------------------------------------------
+    fns = ["Book", "Get", "IdOf", "Tags", "TagMask", "TierOf", "CanRate", "Rate", "Retract", "Clear", "ClearVoter", "Met",
+           "InMyGroup", "Asks", "Answer", "Later", "Drop", "Quiet", "TestAsk", "RingCandidates", "RingMessage", "Ring",
+           "RingStatus", "MarkKeen", "NoRing", "InviteKeen", "Invite", "Scan", "EndSession", "Prune", "ValidDoc", "DoctorLines"]
+    missing = lst(spencer.eval_json("(function() local out = {} for _, n in ipairs(%s) do if type(Greenfields.Pugs[n]) ~= 'function' "
+                                    "then out[#out + 1] = n end end return out end)()" % L(fns)))
+    check("api: every GF.Pugs function in the contract is there", missing == [], missing)
+    missing = lst(spencer.eval_json("(function() local out = {} for _, n in ipairs(%s) do if type(Greenfields.PugsUI[n]) ~= 'function' "
+                                    "then out[#out + 1] = n end end return out end)()" % L(["BuildView", "Present", "ShowTest", "OpenRing"])))
+    check("api: GF.PugsUI has BuildView, Present, ShowTest and OpenRing", missing == [], missing)
+    tun = spencer.eval_json("Greenfields.Pugs.T")
+    want_t = {"MIN_SECS": 600, "OUT_GRACE": 300, "INST_GRACE": 600, "VOTE_GAP": 43200, "ASK_TTL": 86400, "MET_DAYS": 30, "SCAN": 60,
+              "RING_GAP": 21600, "BOUNCE_GAP": 1800, "RING_BATCH": 5, "RING_CAP": 25, "PLEB_DAY": 15, "BUCKETS": 10, "BUCKET_MAX": 15,
+              "SAID_NO_DAYS": 7, "SETTLE": 120, "RING_ECHO": 8}
+    check("api: the tunables start where the spec has them", tun == want_t, tun)
+    check("api: session, diag and ValidDoc", spencer.eval_json(
+        "type(Greenfields.Pugs.session.members) == 'table' and type(Greenfields.Pugs.diag) == 'table' "
+        "and type(Greenfields.Pugs.ValidDoc) == 'function'") is True)
+    sets = spencer.eval_json("{Greenfields.db.settings.pugAsk, Greenfields.db.settings.tooltipPugs, Greenfields.db.settings.pugMenu}")
+    check("settings: asks on, stars on tooltips, the menu off till it's been tried", sets == [True, True, False], sets)
+
+    tags = lst(spencer.eval_json("Greenfields.Pugs:Tags()"))
+    check("tags: 15 of them, bits 1 to 15", [t.get("bit") for t in tags] == list(range(1, 16)), tags)
+    check("tags: the keys never move", [t.get("key") for t in tags] == [
+        "tank", "healer", "melee", "ranged", "tactics", "pumps", "value", "snacks", "rez", "ninja", "puller", "runner", "afk", "fire", "mouthy"],
+        [t.get("key") for t in tags])
+    check("tags: four roles, five good, six bad", [t.get("kind") for t in tags] == ["role"] * 4 + ["good"] * 5 + ["bad"] * 6)
+    check("tags: the labels", [t.get("text") for t in tags][4:] == [
+        "Knows the fights", "Pumps", "Friendly", "Brings consumes", "Rezzed me", "Ninja looter",
+        "Overpulls", "Left mid-run", "AFK mid-pull", "Stood in the fire", "Toxic"])
+    masks = spencer.eval_json("{Greenfields.Pugs:TagMask('tank', 'tactics'), Greenfields.Pugs:TagMask(1, 5), Greenfields.Pugs:TagMask(), "
+                              "Greenfields.Pugs:TagMask('mouthy'), Greenfields.Pugs:TagMask('tank', 'tank')}")
+    check("tags: TagMask by key or bit", masks == [17, 17, 0, 16384, 1], masks)
+    tiers = spencer.eval_json("(function() local o = {} for _, h in ipairs({1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5}) do "
+                              "o[#o + 1] = Greenfields.Pugs:TierOf(h, 3).key end o[#o + 1] = Greenfields.Pugs:TierOf(nil, 0).key return o end)()")
+    check("tiers: SuperPleb, Pleb, OK, Good, Great from the half-star shown",
+          tiers == ["superpleb", "superpleb", "pleb", "pleb", "ok", "good", "good", "great", "great", "none"], tiers)
+    texts = spencer.eval_json("(function() local o = {} for _, h in ipairs({1, 2, 3, 4, 5}) do o[#o + 1] = Greenfields.Pugs:TierOf(h, 1).text end "
+                              "o[#o + 1] = Greenfields.Pugs:TierOf(nil, 0).text return o end)()")
+    check("tiers: the names", texts == ["SuperPleb", "Pleb", "OK", "Good", "Great", "Unrated"], texts)
+    for k, p, stars, half, tier in [(1, 0, 4.0, 4.0, "good"), (2, 0, 4.33, 4.5, "great"), (0, 1, 2.0, 2.0, "pleb"),
+                                    (0, 2, 1.67, 1.5, "superpleb"), (1, 1, 3.0, 3.0, "ok"), (2, 1, 3.5, 3.5, "good"),
+                                    (0, 3, 1.5, 1.5, "superpleb"), (3, 4, 2.75, 3.0, "ok"), (5, 0, 4.67, 4.5, "great"),
+                                    (10, 0, 4.82, 5.0, "great")]:
+        got = spencer.eval_json("(function() local e = { kudos = %d, pleb = %d } Greenfields.Pugs.Score(e) "
+                                "return { e.stars, e.half, e.tier.key, e.n } end)()" % (k, p))
+        check("stars: %d kudos, %d pleb -> %.2f, shows %.1f, %s" % (k, p, stars, half, tier),
+              got and abs(got[0] - stars) < 0.01 and got[1] == half and got[2] == tier and got[3] == k + p, got)
+    got = spencer.eval_json("(function() local e = { kudos = 0, pleb = 0 } Greenfields.Pugs.Score(e) "
+                            "return { e.stars == nil, e.half == nil, e.tier.key, e.oneWord } end)()")
+    check("stars: no votes, no stars", got == [True, True, "none", False], got)
+
+    # --- names: a pug is their full name ----------------------------------------------------------
+    check("names: IdOf", spencer.eval_json("Greenfields.Pugs:IdOf('Randy McGee')") == "randy_mcgee")
+    vf = {"Randy McGee": True, "Randy": False, "A B": True, "AB": False, "Ren\u00e9e Smith": True, "Randy Mc Gee": False,
+          " Randy": False, "Randy ": False, "Ran|dy McGee": False, "Ran:dy McGee": False, "Randy\tMcGee": False,
+          "a" * 23 + " " + "b" * 24: True, "a" * 24 + " " + "b" * 24: False}
+    got = {k: spencer.eval_json("Greenfields.Pugs.ValidFull(%s)" % L(k)) for k in vf}
+    check("names: a full name is 3-48 bytes, one space between two parts, no | or : or control bytes, accents fine",
+          got == vf, {k: v for k, v in got.items() if v != vf[k]})
+
+    # --- the empty tab, before there are any pugs ------------------------------------------------------
+    spencer.lua("Greenfields.UI:OpenMain('roster')")
+    sim.advance(1)
+    check("tab: the page opens on Residents", page_tab(spencer) == "residents", page_tab(spencer))
+    check("tab: Residents has its refresh, filter and search", [shown(spencer, PAGE + "." + k) for k in ("refresh", "filterDD", "searchBox")]
+          == [True, True, True])
+    check("tab: Pugs isn't built till it's picked", spencer.eval_json(V + " == nil") is True)
+    spencer.lua("Greenfields.UI:ShowPage('roster', 'pugs')")
+    sim.advance(1)
+    check("tab: 'pugs' opens Pugs", page_tab(spencer) == "pugs", page_tab(spencer))
+    check("tab: Pugs hides the street's refresh, filter and search",
+          [shown(spencer, PAGE + "." + k) for k in ("refresh", "filterDD", "searchBox")] == [False, False, False])
+    check("tab: the Residents body sits out", shown(spencer, PAGE + ".views.residents") is False)
+    check("tab: the Pugs view is up", shown(spencer, V) is True)
+    check("empty: No pugs yet", shown(spencer, V + ".emptyNone") is True
+          and spencer.eval_json(V + ".emptyNone.heading:GetText()") == "No pugs yet")
+    lines = spencer.eval_json(V + ".emptyNone.text:GetText()") or ""
+    check("empty: says how it works", "Group with a pug for 10 minutes and we'll ask how they went." in lines
+          and "Kudos or Pleb them from this list any time after." in lines
+          and "Once there are top-rated pugs, the Pug finder whispers them for raid night." in lines, lines)
+    check("empty: the Pug finder's greyed, nobody's rated 3 stars", spencer.eval_json("{%s.ringBtn:IsEnabled() and true or false, %s.ringBtn.none}" % (V, V))
+          == [False, True])
+    spencer.Game.CursorTo(spencer.G.Greenfields.UI.pages.roster.frame.views.pugs.ringBtn)
+    spencer.MOCK.UserEnter(spencer.G.Greenfields.UI.pages.roster.frame.views.pugs.ringBtn)
+    tl = tip_lines(spencer)
+    check("empty: the Pug finder's tooltip says why", any("Nobody to whisper yet. It takes 3 stars or better, and more kudos than plebs." in x for x in tl), tl)
+    spencer.MOCK.UserLeave(spencer.G.Greenfields.UI.pages.roster.frame.views.pugs.ringBtn)
+    spencer.lua("GameTooltip:Hide()")
+    check("layout ok: the empty tab", not layout_issues(spencer), layout_issues(spencer))
+    render(spencer, "pugs-empty")
+    click(spencer, V + ".emptyNone.action")
+    sim.advance(0.5)
+    rows = prompt_rows(spencer)
+    check("empty: 'Show me the rating card' shows it with three made-up pugs", shown(spencer, PR) is True and len(rows) == 3, rows)
+    check("test card: says it's a preview", "preview" in (spencer.eval_json(PR + ".sub:GetText()") or ""), spencer.eval_json(PR + ".sub:GetText()"))
+    click(spencer, PR + ".close")
+    sim.advance(0.6)
+    check("test card: Close shuts it, nothing kept", shown(spencer, PR) is False and asks(spencer) == [])
+    spencer.lua("Greenfields.UI:RefreshPage('roster')")
+    sim.advance(0.5)
+    check("tab: a refresh stays on Pugs", page_tab(spencer) == "pugs", page_tab(spencer))
+    spencer.lua("Greenfields.UI:HideMain()")
+    sim.advance(0.3)
+    spencer.lua("Greenfields.UI:OpenMain('roster')")
+    sim.advance(0.5)
+    check("tab: open it again and it's back on Residents", page_tab(spencer) == "residents", page_tab(spencer))
+    check("tab: the street's search is back", shown(spencer, PAGE + ".searchBox") is True)
+    spencer.lua("Greenfields.UI:ShowPage('roster', 'pugs')")
+    sim.advance(0.3)
+    spencer.lua("Greenfields.UI:ShowPage('home')")
+    sim.advance(0.3)
+    spencer.lua("Greenfields.UI:ShowPage('roster')")
+    sim.advance(0.3)
+    check("tab: another page and back lands on Residents", page_tab(spencer) == "residents", page_tab(spencer))
+    spencer.lua("Greenfields.UI:ShowPage('roster', 'residents')")
+    sim.advance(0.3)
+    check("tab: 'residents' picks Residents", page_tab(spencer) == "residents")
+    spencer.lua("Greenfields.UI:HideMain()")
+
+    # --- pugs ---------------------------------------------------------------------------------------
+    sim.add_pug("Randy", "McGee", "ROGUE", "Human", 60, guild="Southshore Swingers")
+    sim.add_pug("Bazza", "Smith", "PRIEST", "Dwarf", 60)          # Bazza's namesake
+    sim.add_pug("Kylie", "Pike", "PRIEST", "Dwarf", 60)           # guildie Kylie's namesake
+    sim.add_pug("Bevan", "Doyle", "WARRIOR", "NightElf", 58)
+    sim.add_pug("Tracey", "Dunn", "DRUID", "NightElf", 60)
+    sim.add_pug("Wally", "Walkabout", "HUNTER", "NightElf", 60, online=False)
+    # Macca's left the guild this session: the roster's said "Macca Greenfield", so he's still one of ours
+    for c in sim.clients:
+        c.Game.RemoveMember("Macca", None)
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    sim.advance(6)
+
+    # --- run A: in a fight nobody starts; a guildie out of range isn't a pug; 7 minutes isn't enough ---
+    spencer.Game.SetCombat(True)
+    sim.set_group("party", ["Spencer", "Bazza", "Davo", "Randy McGee", "Bazza Smith"], "Spencer")
+    sim.set_member("Davo", far=True)
+    sim.advance(15)
+    check("reads: in a fight nobody starts", members(spencer) == {}, members(spencer))
+    check("reads: a read in a fight is incomplete", ev(spencer, "Greenfields.Pugs.diag.incomplete") >= 1)
+    spencer.Game.SetCombat(False)
+    sim.advance(5)
+    m = members(spencer)
+    check("reads: after the fight the two pugs start, the namesake too", sorted(m) == ["bazza_smith", "randy_mcgee"], sorted(m))
+    m = members(bazza)
+    check("reads: on Bazza's own client his namesake's a pug and he isn't", sorted(m) == ["bazza_smith", "randy_mcgee"], sorted(m))
+    u = token_of(spencer, "Davo Greenfield")
+    far = spencer.eval_json("{ g = GetGuildInfo(%s) or 'none', m = UnitIsInMyGuild(%s) and 'yes' or 'no' }" % (L(u), L(u)))
+    check("reads: Davo's out of range (no guild from the client) and still not a pug", "davo_greenfield" not in members(spencer)
+          and far == {"g": "none", "m": "no"}, (u, far))
+    for c in (spencer, bazza):
+        c.Game.EnterInstance(c.rt.execute("return " + L(DM)))
+    sim.advance(25)
+    check("session: in Deadmines", spencer.eval_json("{Greenfields.Pugs.session.inInstance, Greenfields.Pugs.session.z}") == [True, "Deadmines"])
+    check("rate: not before ten minutes together", rate(spencer, "Randy McGee", 1) == [False, "notmet"])
+    spencer.lua("Greenfields.db.settings.pugMenu = true")
+    ent = lst(spencer.unit_menu("party3"))
+    txt = {e.get("text"): e.get("enabled") for e in ent}
+    check("menu: before ten minutes the two are there, greyed", txt.get("Kudos (after 10 minutes together)") is False
+          and txt.get("Pleb (after 10 minutes together)") is False and "Greenfields" in txt and "Pugs page" in txt, ent)
+    ok, why = spencer.click_menu("Kudos (after 10 minutes together)")
+    check("menu: a greyed one does nothing", (ok, why) == (False, "disabled") and (entry(spencer, "randy_mcgee") or {}).get("n") == 0,
+          (ok, why, (entry(spencer, "randy_mcgee") or {}).get("n")))
+    spencer.lua("Greenfields.db.settings.pugMenu = false")
+    check("menu: setting off, nothing", lst(spencer.unit_menu("party3")) == [])
+    # names and GUIDs hidden for a couple of reads: incomplete, nobody's time ends, the run goes on
+    inc0, sec0 = ev(spencer, "Greenfields.Pugs.diag.incomplete"), ev(spencer, "Greenfields.Pugs.diag.skippedSecret")
+    started = ev(spencer, "Greenfields.Pugs.session.started")
+    spencer.Game.SetSecret("names", True)
+    spencer.Game.SetSecret("guids", True)
+    sim.advance(130)
+    m = members(spencer)
+    spencer.Game.SetSecret("names", False)
+    spencer.Game.SetSecret("guids", False)
+    inc1, sec1 = ev(spencer, "Greenfields.Pugs.diag.incomplete"), ev(spencer, "Greenfields.Pugs.diag.skippedSecret")
+    check("reads: hidden names make the reads incomplete", inc1 >= inc0 + 2 and sec1 > sec0, (inc0, inc1, sec0, sec1, ev(spencer, "Greenfields.Pugs.diag.lastRead")))
+    check("reads: an incomplete read ends nobody's time and not the run", sorted(m) == ["bazza_smith", "randy_mcgee"]
+          and not any(x.get("left") or x.get("closed") for x in m.values()) and ev(spencer, "Greenfields.Pugs.session.started") == started, m)
+    sim.advance(250)
+    leave((spencer, bazza))
+    check("ask: seven minutes in Deadmines isn't enough", asks(spencer) == [] and asks(bazza) == [], asks(spencer))
+    check("ask: the doctor says why", "nobody long enough" in (ev(spencer, "Greenfields.Pugs.diag.noAsk") or ""),
+          ev(spencer, "Greenfields.Pugs.diag.noAsk"))
+    check("session: leaving ends it", ev(spencer, "Greenfields.Pugs.session.started") is None)
+
+    # --- run B: a fight hides who left; 13 minutes and the ask goes up --------------------------------
+    group(["Spencer", "Bazza", "Davo", "Randy McGee", "Bazza Smith"], inst=DM, clients=(spencer, bazza))
+    sim.set_member("Davo", far=True)
+    sim.advance(120)
+    spencer.Game.SetCombat(True)
+    sim.set_group("party", ["Spencer", "Bazza", "Davo", "Randy McGee"], "Spencer")
+    sim.set_member("Davo", far=True)
+    sim.advance(70)
+    m = members(spencer).get("bazza_smith") or {}
+    mb = members(bazza).get("bazza_smith") or {}
+    check("reads: in a fight a pug who's gone isn't marked gone", m and not m.get("left") and not m.get("closed"), m)
+    check("reads: out of the fight (Bazza's client) the same read sees him go", mb.get("left") is not None, mb)
+    sim.set_group("party", ["Spencer", "Bazza", "Davo", "Randy McGee", "Bazza Smith"], "Spencer")
+    sim.set_member("Davo", far=True)
+    spencer.Game.SetCombat(False)
+    sim.advance(560)
+    check("rate: after ten minutes together, in the group", spencer.eval_json("{Greenfields.Pugs:CanRate('Randy McGee')}") == [True],
+          spencer.eval_json("{Greenfields.Pugs:CanRate('Randy McGee')}"))
+    check("rate: in my group", spencer.eval_json("Greenfields.Pugs:InMyGroup('randy_mcgee')") is True)
+    check("rate: a guildie can't be", rate(spencer, "Bazza Greenfield", 1) == [False, "guildie"])
+    check("rate: nor an out-of-range one", rate(spencer, "Davo Greenfield", 1) == [False, "guildie"])
+    check("rate: nor Macca, who left the guild today", spencer.eval_json("{Greenfields.Pugs:CanRate('Macca Greenfield')}") == [False, "guildie"],
+          spencer.eval_json("{Greenfields.Pugs:CanRate('Macca Greenfield')}"))
+    check("rate: nor yourself", rate(spencer, "Spencer Greenfield", 1) == [False, "self"])
+    check("rate: nor a bare first name", rate(spencer, "Wally", 1) == [False, "noname"])
+    check("rate: nor someone never met", rate(spencer, "Wally Walkabout", 1) == [False, "notmet"])
+    spencer.lua("Greenfields.db.settings.pugMenu = true")
+    tok = lambda full: token_of(spencer, full)
+    ent = lst(spencer.unit_menu(tok("Randy McGee")))
+    texts = [e.get("text") for e in ent]
+    check("menu: a pug in my group gets Greenfields, Kudos, Pleb, Pugs page",
+          [e.get("kind") for e in ent][:2] == ["divider", "title"] and texts[1:] == ["Greenfields", "Kudos", "Pleb", "Pugs page"], ent)
+    check("menu: nothing on a guildie", lst(spencer.unit_menu(tok("Bazza Greenfield"))) == [], tok("Bazza Greenfield"))
+    check("menu: nothing on an out-of-range guildie", lst(spencer.unit_menu(tok("Davo Greenfield"))) == [])
+    check("menu: nothing off a group frame", lst(spencer.unit_menu("target", which="PARTY")) == [])
+    check("menu: hidden name fields make no difference", "Kudos" in [e.get("text") for e in lst(spencer.unit_menu(tok("Randy McGee"), secret=True))])
+    ok, why = spencer.click_menu("Kudos")
+    sim.advance(1)
+    e = entry(spencer, "randy_mcgee") or {}
+    check("menu: Kudos rates them, with the role their class guesses", ok and (e.get("mine") or {}).get("v") == 1
+          and (e.get("mine") or {}).get("tg") == 4, (ok, why, e.get("mine")))
+    check("menu: and a toast says so", any(t.get("title") == "Kudos to Randy McGee" for t in toasts(spencer)), toasts(spencer)[-3:])
+    spencer.lua("Greenfields.db.settings.pugMenu = false")
+    leave((spencer, bazza))
+    a = asks(spencer)
+    check("ask: after 13 minutes, one ask; Randy's rated so he's left out", len(a) == 1 and a[0].get("pugs") == ["bazza_smith"], a)
+    check("ask: where and how long", a and a[0].get("z") == "Deadmines" and a[0].get("secs", 0) >= 600, a)
+    a = asks(bazza)
+    check("ask: Bazza's client asks about both", len(a) == 1 and sorted(a[0].get("pugs", [])) == ["bazza_smith", "randy_mcgee"], a)
+    check("ask: Shazza wasn't there", asks(shazza) == [])
+    sim.advance(1)
+    check("card: up by itself after the run", shown(spencer, PR) is True and prompt_rows(spencer) == ["bazza_smith"], prompt_rows(spencer))
+    check("card: the title", spencer.eval_json(PR + ".title:GetText()") == "Rate your pugs")
+    sub = spencer.eval_json(PR + ".sub:GetText()") or ""
+    check("card: where, how long, and whose name goes on it", sub.startswith("Deadmines, ") and "minutes" in sub
+          and sub.endswith("Your name goes on it."), sub)
+    check("card: the buttons", spencer.eval_json("{%s.good.label:GetText(), %s.done.label:GetText(), %s.later.label:GetText(), "
+                                                 "%s.never.label:GetText(), %s.quiet.label:GetText(), %s.close.label:GetText()}" % ((PR,) * 6))
+          == ["Kudos all", "Done", "Later", "Skip", "Not today", "Close"])
+    check("card: on Bazza's client too, both of them", shown(bazza, PR) is True and sorted(prompt_rows(bazza)) == ["bazza_smith", "randy_mcgee"])
+    render(spencer, "pugs-prompt", crop=PR)
+    check("tab: the ask's counted on the tab", spencer.eval_json(PAGE + ".tabs.buttons[2].countText:GetText()") == "1",
+          spencer.eval_json(PAGE + ".tabs.buttons[2].countText:GetText()"))
+    check("sidebar: and on Residents", spencer.eval_json("{%s.nav.buttons.roster.badge:IsShown() and true or false, "
+                                                         "%s.nav.buttons.roster.badge.label:GetText()}" % (MAIN_FRAME, MAIN_FRAME)) == [True, "1"],
+          spencer.eval_json("%s.nav.buttons.roster.badge.label:GetText()" % MAIN_FRAME))
+
+    # Bazza: a pleb for his namesake with a tag, then Kudos all kudos Randy
+    i = prompt_row(bazza, "bazza_smith")
+    click(bazza, "%s.rows[%d].pleb" % (PR, i))
+    sim.advance(0.2)
+    chips = lst(bazza.eval_json("(function() local o = {} for _, c in ipairs(GreenfieldsPugPrompt.rows[%d].chips) do "
+                                "o[#o + 1] = { c.tag.key, c.on == true } end return o end)()" % i))
+    check("card: a pleb gets the role chips and the bad tags, the guess ticked", ["healer", True] in chips
+          and any(k == "afk" for k, _ in chips) and not any(k == "tactics" for k, _ in chips), chips)
+    bazza.lua_hw("for _, c in ipairs(GreenfieldsPugPrompt.rows[%d].chips) do if c.tag.key == 'afk' then c:Click() end end" % i)
+    click(bazza, PR + ".good")
+    sim.advance(1)
+    check("Kudos all: the ask's answered", asks(bazza) == [] and shown(bazza, PR) is False)
+    mine = bazza.eval_json("{(Greenfields.Pugs:Get('randy_mcgee').mine or {}).v, (Greenfields.Pugs:Get('randy_mcgee').mine or {}).tg, "
+                           "(Greenfields.Pugs:Get('bazza_smith').mine or {}).v, (Greenfields.Pugs:Get('bazza_smith').mine or {}).tg}")
+    check("Kudos all: the one not picked gets kudos (guessed role), the pick stands with its tag",
+          mine and mine[0] == 1 and mine[1] == 4 and mine[2] == -1 and mine[3] == 2 + 4096, mine)
+    check("Kudos all: a toast", any(t.get("title") == "Kudos all" for t in toasts(bazza)), toasts(bazza)[-2:])
+    # Spencer: Later
+    click(spencer, PR + ".later")
+    sim.advance(1)
+    a = asks(spencer)
+    check("Later: the card goes, the ask waits", shown(spencer, PR) is False and len(a) == 1 and a[0].get("later"), a)
+
+    # --- votes land everywhere -------------------------------------------------------------------------
+    sim.advance(5)
+    e = entry(shazza, "randy_mcgee") or {}
+    check("sync: Shazza's book has Randy on two kudos", e.get("kudos") == 2 and e.get("n") == 2 and e.get("half") == 4.5
+          and (e.get("tier") or {}).get("key") == "great", {k: e.get(k) for k in ("kudos", "pleb", "n", "half")})
+    check("sync: whose kudos, by name", e.get("kudosBy") == ["Bazza", "Spencer"], e.get("kudosBy"))
+    check("sync: the role from the votes, not a guess", e.get("role") == "melee" and not e.get("guessed"), (e.get("role"), e.get("guessed")))
+    check("sync: identity from the vote", e.get("name") == "Randy McGee" and e.get("class") == "ROGUE" and e.get("level") == 60
+          and e.get("guild") == "Southshore Swingers" and e.get("where") == "Deadmines", {k: e.get(k) for k in ("name", "class", "level", "guild", "where")})
+    e = entry(shazza, "bazza_smith") or {}
+    check("sync: Bazza Smith's a Pleb on just one vote", e.get("pleb") == 1 and (e.get("tier") or {}).get("key") == "pleb"
+          and e.get("oneWord") is True and e.get("plebBy") == ["Bazza"], {k: e.get(k) for k in ("pleb", "oneWord", "plebBy")})
+    check("sync: top tags leave the role out", e.get("top") == [13] and e.get("role") == "healer", (e.get("top"), e.get("role")))
+    check("sync: mine says which character voted", (entry(spencer, "randy_mcgee") or {}).get("mine", {}).get("by") == "Spencer")
+    mism, _ = compare_datasets(sim, ["pugs"])
+    check("sync: every client holds the same pugs docs", not mism, mism)
+
+    # --- asks: one waiting ask a pug, mutes, skip -------------------------------------------------------
+    # VOTE_GAP down to a second for this run, so it's the waiting ask that keeps him out, not the mute
+    shrink(spencer, VOTE_GAP=1)
+    group(["Spencer", "Bazza", "Bazza Smith"], inst=DM, clients=(spencer, bazza))
+    sim.advance(700)
+    leave((spencer, bazza))
+    shrink(spencer, VOTE_GAP=43200)
+    check("ask: someone already waiting in an ask isn't asked about twice", len(asks(spencer)) == 1
+          and "asked lately" in (ev(spencer, "Greenfields.Pugs.diag.noAsk") or ""), (asks(spencer), ev(spencer, "Greenfields.Pugs.diag.noAsk")))
+    check("ask: a vote mutes them (Bazza voted on his namesake)", asks(bazza) == [], asks(bazza))
+    spencer.lua("Greenfields.UI:ShowPage('roster', 'pugs')")
+    sim.advance(0.5)
+    wt = spencer.eval_json(V + ".waiting.text:GetText()") or ""
+    check("tab: the 'Waiting on you' strip", shown(spencer, V + ".waiting") is True and "Deadmines, 1 pug" in wt, wt)
+    click(spencer, V + ".waiting.skip")
+    sim.advance(0.5)
+    check("tab: Skip drops the ask", asks(spencer) == [] and shown(spencer, V + ".waiting") is False)
+    spencer.lua("Greenfields.UI:HideMain()")
+    group(["Spencer", "Bazza Smith"], inst=DM, clients=(spencer,))
+    sim.advance(700)
+    leave((spencer,))
+    check("ask: asked about once, muted for VOTE_GAP after", asks(spencer) == [], asks(spencer))
+    # VOTE_GAP is 12 hours: shrunk to a minute here instead of waiting it out
+    shrink(spencer, VOTE_GAP=60)
+    sim.advance(61)
+    group(["Spencer", "Bazza Smith"], inst=DM, clients=(spencer,))
+    sim.advance(700)
+    leave((spencer,))
+    a = asks(spencer)
+    check("ask: after VOTE_GAP they're asked about again", len(a) == 1 and a[0].get("pugs") == ["bazza_smith"], a)
+    sim.advance(1)
+    click(spencer, PR + ".never")
+    sim.advance(1)
+    check("Skip: the ask's gone, nobody rated", asks(spencer) == [] and ((entry(spencer, "bazza_smith") or {}).get("mine") is None))
+
+    # --- who gets asked (MIN_SECS down to a minute: the ten-minute rule's had its real-time test above) -----
+    for c in sim.clients:
+        shrink(c, MIN_SECS=60, VOTE_GAP=60)
+    spencer.MOCK.HideSpecials(MAIN_FRAME)
+    spencer.lua("Greenfields.cdb.pugs.asks = {}")
+    group(["Spencer", "Randy McGee", "Bazza Smith", "Kylie Pike", "Bevan Doyle", "Tracey Dunn"], kind="raid")
+    sim.advance(90)
+    check("reads: an open-world raid of five pugs, all tracked", len(members(spencer)) == 5, sorted(members(spencer)))
+    leave()
+    check("ask: none for an open-world group of five pugs", asks(spencer) == []
+          and ev(spencer, "Greenfields.Pugs.diag.noAsk") == "open-world group of 5", ev(spencer, "Greenfields.Pugs.diag.noAsk"))
+    group(["Spencer", "Kylie Pike", "Bevan Doyle"])
+    sim.advance(90)
+    leave()
+    a = asks(spencer)
+    check("ask: an open-world party of two pugs is asked about", len(a) == 1 and sorted(a[0].get("pugs", [])) == ["bevan_doyle", "kylie_pike"], a)
+    check("ask: Kylie Pike's a pug though guildie Kylie shares her name", "kylie_pike" in (a[0].get("pugs", []) if a else []))
+    sim.advance(1)
+    click(spencer, PR + ".later")
+    sim.advance(1)
+    runs0 = tbl(ev(spencer, "Greenfields.cdb.pugs.met.tracey_dunn")).get("runs") or 0
+    group(["Spencer", "Tracey Dunn"], inst=DM, clients=(spencer,))
+    sim.advance(90)
+    spencer.Game.LeaveInstance("Westfall")
+    sim.advance(300)
+    check("session: out of the instance under INST_GRACE, the run's still on", ev(spencer, "Greenfields.Pugs.session.inInstance") is True
+          and len(asks(spencer)) == 1)
+    sim.advance(320)
+    a = asks(spencer)
+    check("session: out of the instance for INST_GRACE ends the run, still grouped", len(a) == 2 and a[-1].get("pugs") == ["tracey_dunn"], a)
+    sim.advance(70)
+    check("session: and a new one starts, still grouped", ev(spencer, "Greenfields.Pugs.session.started") is not None
+          and (tbl(ev(spencer, "Greenfields.cdb.pugs.met.tracey_dunn")).get("runs") == runs0 + 2), (runs0, ev(spencer, "Greenfields.cdb.pugs.met.tracey_dunn")))
+    leave()
+    sim.advance(1)
+    spencer.MOCK.HideSpecials(MAIN_FRAME)
+    for a in asks(spencer):
+        spencer.lua("Greenfields.Pugs:Drop(%s)" % L(a["id"]))
+    sim.advance(61)
+    group(["Spencer", "Tracey Dunn"])
+    sim.advance(10)
+    spencer.Game.EnterInstance(spencer.rt.execute("return " + L(WSG)))
+    sim.advance(90)
+    leave((spencer,))
+    check("ask: none from a battleground", asks(spencer) == [] and ev(spencer, "Greenfields.Pugs.diag.noAsk") == "battleground",
+          ev(spencer, "Greenfields.Pugs.diag.noAsk"))
+    spencer.lua("Greenfields.db.settings.pugAsk = false")
+    group(["Spencer", "Tracey Dunn"], inst=DM, clients=(spencer,))
+    sim.advance(90)
+    leave((spencer,))
+    check("ask: none with the setting off", asks(spencer) == [] and ev(spencer, "Greenfields.Pugs.diag.noAsk") == "asks are off",
+          ev(spencer, "Greenfields.Pugs.diag.noAsk"))
+    spencer.lua("Greenfields.db.settings.pugAsk = true")
+    slash(spencer, "pugs quiet")
+    check("/gf pugs quiet: no asks for a day", (ev(spencer, "Greenfields.Pugs:Quieted()") or 0) > 86000,
+          (ev(spencer, "Greenfields.Pugs:Quieted()"), [str(x) for x in spencer.jsonv(spencer.MOCK.printLog)][-2:]))
+    group(["Spencer", "Tracey Dunn"], inst=DM, clients=(spencer,))
+    sim.advance(90)
+    leave((spencer,))
+    check("ask: none on a 'Not today'", asks(spencer) == [] and ev(spencer, "Greenfields.Pugs.diag.noAsk") == "not today",
+          ev(spencer, "Greenfields.Pugs.diag.noAsk"))
+    spencer.lua("Greenfields.Pugs:Quiet(0)")
+    check("quiet: Quiet(0) undoes it", ev(spencer, "Greenfields.Pugs:Quieted() == nil") is True)
+    # ten waiting at most, and a day old is gone
+    spencer.lua("local c = Greenfields.cdb.pugs local t = GetServerTime() c.asks = {} "
+                "for i = 1, 10 do c.asks[i] = { id = 'q' .. i, t = t - 1000 + i, z = 'Stockade', secs = 900, pugs = { 'nobody_number' .. i }, people = {} } end "
+                "c.asks[1].t = t - 86401")
+    check("ask: a day old and it's gone", len(asks(spencer)) == 9 and asks(spencer)[0].get("id") == "q2")
+    spencer.lua("local c = Greenfields.cdb.pugs local t = GetServerTime() "
+                "table.insert(c.asks, 1, { id = 'q0', t = t - 2000, z = 'Stockade', secs = 900, pugs = { 'nobody_number0' }, people = {} })")
+    spencer.lua("local s = Greenfields.Pugs.session s.started = GetServerTime() - 900 s.inInstance = true s.z = 'Stockade' "
+                "s.members = { zed_testing = { secs = 900, n = 'Zed Testing' } } Greenfields.Pugs:EndSession('test')")
+    a = asks(spencer)
+    check("ask: ten waiting at most, the oldest goes", len(a) == 10 and a[-1].get("pugs") == ["zed_testing"] and a[0].get("id") == "q2",
+          [x.get("id") for x in a])
+    sim.advance(1)
+    spencer.MOCK.HideSpecials(MAIN_FRAME)
+    spencer.lua("Greenfields.cdb.pugs.asks = {} Greenfields.Pugs:Invalidate()")
+    sim.advance(1)
+
+    # --- votes: who can, the family rule, the officers' markers -------------------------------------------
+    def seed_met(c, people, secs=900):
+        # as if they'd grouped: name, class, level, GUID, how long together (people: pugs, or (name, class, level))
+        recs = {}
+        for p in people:
+            full, w = (p, sim.world[p]) if isinstance(p, str) else (p[0], {"class": p[1], "race": "Human", "level": p[2], "guid": guid_for(p[0])})
+            recs[full.lower().replace(" ", "_")] = {"n": full, "c": w["class"], "r": w["race"], "l": w["level"], "g": w["guid"],
+                                                    "gu": w.get("guildName"), "z": "Deadmines", "secs": secs, "runs": 1}
+        c.lua("local m, t = Greenfields.cdb.pugs.met, GetServerTime() for id, r in pairs(...) do r.first, r.last, r.seen = t - 3600, t, t m[id] = r end",
+              c.rt.execute("return " + L(recs)))
+
+    check("rate: Shazza's never grouped with Randy", rate(shazza, "Randy McGee", -1) == [False, "notmet"], rate(shazza, "Randy McGee", -1))
+    seed_met(shazza, ["Randy McGee", "Kylie Pike"])
+    r = rate(shazza, "Randy McGee", -1, "fire")
+    check("rate: after a run together she can", r == [True], r)
+    sim.advance(5)
+
+    def counts(c, x):
+        e = entry(c, x) or {}
+        return [e.get("n"), e.get("kudos"), e.get("pleb")]
+
+    check("book: three voters, three votes", counts(spencer, "randy_mcgee") == [3, 2, 1], counts(spencer, "randy_mcgee"))
+    shazza.lua("Greenfields.Profile:SetMain('Nobodyhome')")
+    sim.advance(60)
+    check("family: a main nobody on the roster answers to changes nothing", counts(spencer, "randy_mcgee") == [3, 2, 1],
+          counts(spencer, "randy_mcgee"))
+    shazza.lua("Greenfields.Profile:SetMain('Bazza')")
+    sim.advance(60)
+    e = entry(spencer, "randy_mcgee") or {}
+    check("family: claiming to be Bazza's alt can't outvote Bazza's own vote", counts(spencer, "randy_mcgee") == [2, 2, 0]
+          and e.get("kudosBy") == ["Bazza", "Spencer"], (counts(spencer, "randy_mcgee"), e.get("kudosBy")))
+    r = bazza.eval_json("{Greenfields.Pugs:Retract('randy_mcgee')}")
+    sim.advance(5)
+    e = entry(spencer, "randy_mcgee") or {}
+    check("family: Bazza takes his back, and the alt's vote speaks for the family", r == [True] and counts(spencer, "randy_mcgee") == [2, 1, 1]
+          and e.get("plebBy") == ["Bazza"], (r, counts(spencer, "randy_mcgee"), e.get("plebBy")))
+    check("family: Shazza's book shows it's hers", (entry(shazza, "randy_mcgee") or {}).get("mine", {}).get("by") == "Shazza")
+    rate(bazza, "Randy McGee", 1, "pumps")
+    sim.advance(5)
+    check("family: the main's own vote's back on top", counts(spencer, "randy_mcgee") == [2, 2, 0], counts(spencer, "randy_mcgee"))
+    shazza.lua("Greenfields.Profile:SetMain(nil)")
+    sim.advance(60)
+    check("family: claim dropped, three votes again", counts(spencer, "randy_mcgee") == [3, 2, 1], counts(spencer, "randy_mcgee"))
+    check("retract: nothing to take back", spencer.eval_json("{Greenfields.Pugs:Retract('kylie_pike')}") == [False, "none"])
+    docs = spencer.eval_json("(function() local o = {} for id, d in pairs(Greenfields.Store:All('pugs')) do if id:find('^Spencer:') then "
+                             "for pid in pairs(d.v) do local s = 0 for i = 1, #pid do s = s + pid:byte(i) end o[#o + 1] = { id, pid, s % 10 } end end end return o end)()")
+    check("buckets: my votes sit in Spencer:spencer_greenfield:<byte sum mod 10>",
+          docs and all(d[0] == "Spencer:spencer_greenfield:%d" % d[2] for d in docs), docs)
+
+    # officers' markers
+    check("clear: officers only", shazza.eval_json("{Greenfields.Pugs:Clear('randy_mcgee')}") == [False, "notofficer"])
+    r = spencer.eval_json("{Greenfields.Pugs:Clear('randy_mcgee')}")
+    sim.advance(5)
+    check("clear: every vote on Randy so far stops counting, everywhere", r == [True]
+          and [counts(c, "randy_mcgee")[0] for c in sim.clients] == [0, 0, 0], [counts(c, "randy_mcgee") for c in sim.clients])
+    sim.advance(2)
+    r = rate(spencer, "Randy McGee", 1, "pumps")
+    sim.advance(5)
+    check("clear: a vote after the marker counts", r == [True] and counts(bazza, "randy_mcgee") == [1, 1, 0], counts(bazza, "randy_mcgee"))
+    r = rate(shazza, "Kylie Pike", 1, "healer")
+    sim.advance(5)
+    check("clear voter: Shazza's kudos for Kylie Pike is in", r == [True] and counts(bazza, "kylie_pike") == [1, 1, 0], counts(bazza, "kylie_pike"))
+    check("clear voter: officers only", shazza.eval_json("{Greenfields.Pugs:ClearVoter('spencer_greenfield')}") == [False, "notofficer"])
+    r = bazza.eval_json("{Greenfields.Pugs:ClearVoter('shazza_greenfield')}")
+    sim.advance(5)
+    check("clear voter: everything that voter's cast so far stops counting", r == [True]
+          and [counts(c, "kylie_pike")[0] or 0 for c in sim.clients] == [0, 0, 0], [counts(c, "kylie_pike") for c in sim.clients])
+    cw = spencer.eval_json(
+        "(function() local d, t = Greenfields.Store.defs.pugs, GetServerTime() local function w(...) return d.canWrite(...) and true or false end return { "
+        "w('Shazza', '!clear:randy_mcgee:Shazza', { t = t }, nil), w('Bazza', '!clear:randy_mcgee:Bazza', { t = t }, nil), "
+        "w('Shazza', 'Bazza:bazza_greenfield:3', { v = {} }, nil), w('Bazza', 'Bazza:bazza_greenfield:3', { v = {} }, nil), "
+        "w('Spencer', 'Bazza:bazza_greenfield:3', nil, { v = {} }), w('Shazza', 'Bazza:bazza_greenfield:3', nil, { v = {} }), "
+        "w('Bazza', 'Bazza:bazza_greenfield:3', nil, nil), w('Shazza', 'Bazza:bazza_greenfield:3', nil, nil), "
+        "w('Shazza', '!voter:bazza_greenfield:Shazza', nil, { t = t }), w('Spencer', 'junk', { v = {} }, nil) } end)()")
+    check("canWrite: markers go by shape (the book honours an officer's only); a bucket is its owner's; an officer can delete one",
+          cw == [True, True, False, True, True, False, True, False, True, False], cw)
+
+    # the validator, with junk
+    now = int(spencer.eval_json("GetServerTime()"))
+
+    def vd(id_, doc):
+        return spencer.eval_json("Greenfields.Pugs.ValidDoc(%s, %s)" % (L(id_), L(doc)))
+
+    good = {"v": {"randy_mcgee": {"p": "Randy McGee", "v": 1, "t": now, "tg": 17, "l": 60, "c": "ROGUE", "g": "Player-1-0000ABCD",
+                                  "gu": "Southshore Swingers", "z": "Deadmines"}}}
+    check("validate: a good bucket", vd("Spencer:spencer_greenfield:3", good) is True)
+
+    def one(**kw):
+        e = {"p": "Randy McGee", "v": 1, "t": now}
+        e.update(kw)
+        return {"v": {"randy_mcgee": e}}
+
+    junk = {
+        "a pleb with no tags": (one(v=-1), True),
+        "four tags": (one(tg=1 + 16 + 32 + 64), False),
+        "a bad tag on kudos": (one(tg=512), False),
+        "a good tag on a pleb": (one(v=-1, tg=16), False),
+        "a role tag on a pleb": (one(v=-1, tg=2), True),
+        "a mask past bit 15": (one(tg=32768), False),
+        "half a bit": (one(tg=1.5), False),
+        "a | in the name": ({"v": {"randy|mcgee": {"p": "Randy|McGee", "v": 1, "t": now}}}, False),
+        "a 49-byte name": ({"v": {("a" * 24 + "_" + "b" * 24): {"p": "a" * 24 + " " + "b" * 24, "v": 1, "t": now}}}, False),
+        "the key isn't the name's id": ({"v": {"randy_smith": {"p": "Randy McGee", "v": 1, "t": now}}}, False),
+        "no surname": ({"v": {"randy": {"p": "Randy", "v": 1, "t": now}}}, False),
+        "two spaces": ({"v": {"randy_mc_gee": {"p": "Randy Mc Gee", "v": 1, "t": now}}}, False),
+        "v = 0": (one(v=0), False),
+        "v = 2": (one(v=2), False),
+        "t past tomorrow": (one(t=now + 2 * 86400), False),
+        "t = 0": (one(t=0), False),
+        "no t": ({"v": {"randy_mcgee": {"p": "Randy McGee", "v": 1}}}, False),
+        "level 61": (one(l=61), False),
+        "level 0": (one(l=0), False),
+        "level 59.5": (one(l=59.5), False),
+        "a lower-case class": (one(c="rogue"), False),
+        "a 17-letter class": (one(c="A" * 17), False),
+        "an unknown key": (one(x=1), False),
+        "an unknown top key": ({"v": {}, "x": 1}, False),
+        "v isn't a table": ({"v": 3}, False),
+        "a guild with a |": (one(gu="a|b"), False),
+        "a 33-byte guild": (one(gu="g" * 33), False),
+        "a 33-byte place": (one(z="z" * 33), False),
+        "a GUID that's not a player's": (one(g="Creature-1-0000"), False),
+        "a 41-byte GUID": (one(g="Player-" + "1" * 34), False),
+        "an empty bucket": ({"v": {}}, True),
+    }
+    bad = {k: vd("Spencer:spencer_greenfield:3", d) for k, (d, want) in junk.items() if vd("Spencer:spencer_greenfield:3", d) is not want}
+    check("validate: %d junk vectors" % len(junk), not bad, bad)
+    over = {"v": {}}
+    for i in range(16):
+        full = "Pug%c%c Smith" % (65 + i, 97 + i)
+        over["v"][full.lower().replace(" ", "_")] = {"p": full, "v": 1, "t": now}
+    check("validate: 16 votes in a bucket is one too many", vd("Spencer:spencer_greenfield:3", over) is False)
+    check("validate: markers are { t } and nothing else", [vd("!clear:randy_mcgee:Bazza", {"t": now}), vd("!voter:bazza_greenfield:Bazza", {"t": now}),
+                                                             vd("!clear:randy_mcgee:Bazza", {"t": now, "x": 1}), vd("!clear:randy_mcgee:Bazza", {"t": "x"}),
+                                                             vd("!clear:randy_mcgee:Bazza", {"t": now + 2 * 86400}), vd("!clear:randy_mcgee", {"t": now})]
+          == [True, True, False, False, False, False])
+    check("validate: the id's shape", [vd("Spencer:3", good), vd("Spencer:spencer_greenfield:x", good), vd("!other:x", {"t": now}),
+                                       vd("Spencer:spencer_greenfield:3:4", good)] == [False, False, False, False])
+
+    # one name, two people: only the votes on the face we know count
+    sim.advance(61)
+    seed_met(spencer, ["Tracey Dunn"])
+    shazza.lua("local m, t = Greenfields.cdb.pugs.met, GetServerTime() m.tracey_dunn = { n = 'Tracey Dunn', c = 'DRUID', l = 60, "
+               "g = 'Player-1-0BADFACE', secs = 900, first = t - 600, last = t, seen = t }")
+    r1 = rate(spencer, "Tracey Dunn", 1, "healer")
+    sim.advance(2)
+    r2 = rate(shazza, "Tracey Dunn", -1, "mouthy")
+    sim.advance(5)
+    e1, e2 = entry(spencer, "tracey_dunn") or {}, entry(bazza, "tracey_dunn") or {}
+    check("new face: my GUID's votes count, the other's don't", r1 == [True] and r2 == [True] and counts(spencer, "tracey_dunn") == [1, 1, 0]
+          and e1.get("newFace") is True, (counts(spencer, "tracey_dunn"), e1.get("newFace")))
+    check("new face: never met them, the newest vote's GUID wins", counts(bazza, "tracey_dunn") == [1, 0, 1] and e2.get("newFace") is True,
+          (counts(bazza, "tracey_dunn"), e2.get("newFace")))
+
+    # two of you answer to Spencer: ratings are off till it's fixed
+    for c in sim.clients:
+        c.Game.AddMember("Spencer", "Smith", 3, True)
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    sim.advance(3)
+    r = spencer.eval_json("{Greenfields.Pugs:CanRate('Randy McGee')}")
+    check("clash: two Spencers on the roster, no rating", r == [False, "clash"], r)
+    check("clash: says so", "Two of you answer to Spencer. Ratings are off until that's fixed." == spencer.eval_json("Greenfields.Pugs:Why('clash')"))
+    for c in sim.clients:
+        c.Game.RemoveMember("Spencer", "Smith")
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    sim.advance(3)
+    check("clash: fixed, rating's back", spencer.eval_json("{Greenfields.Pugs:CanRate('Randy McGee')}") == [True])
+
+    # moved in: Bevan Doyle joins the guild
+    r = rate(spencer, "Bevan Doyle", 1, "tank")
+    sim.advance(5)
+    check("moved in: Bevan Doyle's in the book first", r == [True] and counts(bazza, "bevan_doyle") == [1, 1, 0], (r, counts(bazza, "bevan_doyle")))
+    for c in sim.clients:
+        c.Game.AddMember("Bevan", "Doyle", 3, False)
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    sim.advance(8)
+    check("moved in: off every client's book", [entry(c, "bevan_doyle") for c in sim.clients] == [None, None, None])
+    check("moved in: can't be rated now", spencer.eval_json("{Greenfields.Pugs:CanRate('Bevan Doyle')}") == [False, "guildie"])
+    held = spencer.eval_json("(function() for id, d in pairs(Greenfields.Store:All('pugs')) do if id:find('^Spencer:') and d.v.bevan_doyle "
+                             "then return true end end return false end)()")
+    check("moved in: my vote's still in my bucket till I log in again", held is True)
+    # log Spencer out and back in: the new runtime meets the same world (pugs and Bevan's roster row)
+    _login = sim.login
+
+    def login_again(c):
+        for full, rec in sim.pugs.items():
+            r2 = {k: v for k, v in rec.items() if k not in ("online", "full")}
+            c.Game.AddPlayer(c.rt.execute("return " + L(r2)))
+        c.Game.AddMember("Bevan", "Doyle", 3, False)
+        c.Game.RemoveMember("Macca", None)
+        _login(c)
+
+    sim.login = login_again
+    try:
+        reload_client(sim, res, spencer, report=False)
+    finally:
+        sim.login = _login
+    spencer = sim.by_name["Spencer"]
+    spencer.set_scenario("pugs")
+    listen(spencer)
+    # a fresh login holds Rate and Retract for SETTLE (2 minutes, so a stale bucket can't go over the
+    # guild's newer one): the settling has its own checks further down, so it's off for the rest of this run
+    shrink(spencer, SETTLE=0)
+    sim.advance(10)
+    held = spencer.eval_json("(function() for id, d in pairs(Greenfields.Store:All('pugs')) do if id:find('^Spencer:') and d.v.bevan_doyle "
+                             "then return true end end return false end)()")
+    check("moved in: at login my vote on him comes back off", held is False, held)
+    sim.advance(5)
+    held = bazza.eval_json("(function() for id, d in pairs(Greenfields.Store:All('pugs')) do if id:find('^Spencer:') and d.v.bevan_doyle "
+                           "then return true end end return false end)()")
+    check("moved in: and that's synced", held is False)
+    check("reload: votes and met records survive", counts(spencer, "randy_mcgee") == [1, 1, 0]
+          and spencer.eval_json("Greenfields.cdb.pugs.met.randy_mcgee ~= nil") is True)
+
+    # the bucket cap and the pleb cap (BUCKETS down to 1 and BUCKET_MAX to 3, so five votes overflow)
+    fakes = ["Pug%s Smith" % ch for ch in "abcde"]
+    seed_met(spencer, [(f, "ROGUE", 60) for f in fakes])
+    shrink(spencer, BUCKETS=1, BUCKET_MAX=3)
+    for f in fakes:
+        rate(spencer, f, 1)
+        sim.advance(1.1)
+    b0 = lst(spencer.eval_json("(function() local o = {} local d = Greenfields.Store:Get('pugs', 'Spencer:spencer_greenfield:0') "
+                               "for k in pairs(d and d.v or {}) do o[#o + 1] = k end table.sort(o) return o end)()"))
+    check("bucket cap: one too many and the bucket's oldest vote goes", len(b0) <= 3
+          and [x for x in b0 if x.startswith("pug")] == ["pugc_smith", "pugd_smith", "puge_smith"], b0)
+    shrink(spencer, BUCKETS=10, BUCKET_MAX=15, PLEB_DAY=2)
+    # Randy's vote sat in bucket 0 too, and went first: put it back
+    rate(spencer, "Randy McGee", 1, "pumps")
+    spencer.lua("Greenfields.db.pugs.pleb = { day = '', n = 0 }")
+    r = [rate(spencer, f, -1) for f in fakes[2:5]]
+    check("pleb cap: the day's third new pleb is refused", r == [[True], [True], [False, "plebcap"]], r)
+    check("pleb cap: plebbing the same one again isn't new", rate(spencer, fakes[2], -1, "fire") == [True])
+    shrink(spencer, PLEB_DAY=15)
+    check("rate: a bad tag on kudos is refused", rate(spencer, fakes[4], 1, "ninja") == [False, "invalid"])
+    check("rate: 0 isn't a vote", rate(spencer, fakes[4], 0) == [False, "invalid"])
+    check("rate: four tags is one too many", rate(spencer, fakes[4], 1, "tank", "pumps", "value", "snacks") == [False, "invalid"])
+
+    # the index stays small: it's bounded by voters (BUCKETS docs each), not by votes. The worst case has
+    # random letters at every id's longest, so deflate gets nothing for free.
+    def letters(seed, n):
+        x, out = seed * 7919 + 17, []
+        for _ in range(n):
+            x = (x * 16807) % 2147483647
+            out.append(chr(97 + x % 26))
+        return "".join(out)
+
+    worst = {}
+    for v in range(40):
+        key, vf = "K" + letters(v + 1, 11), letters(v + 101, 23) + "_" + letters(v + 201, 24)
+        for b in range(10):
+            worst["%s:%s:%d" % (key, vf, b)] = 1796800000 + v * 10 + b
+        # markers carry their author's key: a twelve-letter name, the longest a character gets
+        worst["!voter:" + vf + ":O" + letters(v + 251, 11)] = 1796800000 + v
+    for c in range(100):
+        worst["!clear:" + letters(c + 301, 23) + "_" + letters(c + 401, 24) + ":O" + letters(c + 451, 11)] = 1796800000 + c
+    raw = spencer.eval_json("Greenfields.Serialize.Encode({ 'SX', { c = 'pg', x = %s }, Greenfields.PROTOCOL })" % L(worst))
+
+    def wire_chunks(raw):
+        # Comm deflates, base64s and sends 250 bytes a message (the mock's compression is a stand-in)
+        z = base64.b64encode(zlib.compress(raw.encode("latin-1"), 6)[2:-4])
+        return -(-(len(z) + 1) // 250), len(raw), len(z) + 1
+
+    ch, rawlen, wlen = wire_chunks(raw)
+    check("index: the worst case (40 voters, every bucket, 140 markers, longest ids) fits 60 messages",
+          len(worst) == 540 and ch <= 60, {"entries": len(worst), "raw": rawlen, "wire": wlen, "messages": ch})
+    live = spencer.eval_json("(function() local x = {} for id in pairs(Greenfields.Store:All('pugs')) do x[id] = (Greenfields.Store:Rec('pugs', id) or {}).r or 0 end "
+                             "return Greenfields.Serialize.Encode({ 'SX', { c = 'pg', x = x }, Greenfields.PROTOCOL }) end)()")
+    check("index: this guild's, now", wire_chunks(live)[0] <= 4, wire_chunks(live))
+    fat = {"v": {}}
+    for i in range(15):
+        full = (letters(i + 501, 1).upper() + letters(i + 601, 22) + " " + letters(i + 701, 1).upper() + letters(i + 801, 23))
+        fat["v"][full.lower().replace(" ", "_")] = {"p": full, "v": 1, "t": now - i, "tg": 1 + 16 + 32, "c": "WARRIOR", "l": 60,
+                                                    "g": "Player-1234-%s" % letters(i + 901, 28).upper(),
+                                                    "gu": letters(i + 1001, 32), "z": letters(i + 1101, 32)}
+    check("index: a full bucket with every field at its longest still passes", vd("Spencer:spencer_greenfield:9", fat) is True)
+    raw = spencer.eval_json("Greenfields.Serialize.Encode({ 'SU', { c = 'pg', l = { { 'Spencer:spencer_greenfield:9', 1796800000, 'Spencer', "
+                            "1796800000, %s } } }, Greenfields.PROTOCOL })" % L(fat))
+    check("index: and goes in one update of 16 messages or fewer", wire_chunks(raw)[0] <= 16, wire_chunks(raw))
+
+    # --- a book for the Pug finder --------------------------------------------------------------------------
+    for x in ("puga_smith", "pugb_smith", "pugc_smith", "pugd_smith", "puge_smith", "tracey_dunn"):
+        spencer.lua("Greenfields.Pugs:Retract(%s) Greenfields.cdb.pugs.met[%s] = nil" % (L(x), L(x)))
+    spencer.lua("Greenfields.cdb.pugs.met.tracey_dunn = nil")
+    shazza.lua("Greenfields.Pugs:Retract('tracey_dunn')")
+    BOOK = [("Mick", "Dundee", "WARRIOR", "Dwarf", 60, "Brick Dunny"), ("Davo", "Larrikin", "PALADIN", "Human", 60, None),
+            ("Tazza", "Nguyen", "MAGE", "Gnome", 60, "Mandurah Mages"), ("Shaz", "Dunn", "DRUID", "NightElf", 60, None),
+            ("Narelle", "Fox", "HUNTER", "Dwarf", 60, None), ("Narelle", "Kerr", "ROGUE", "Human", 60, None),
+            ("Kev", "Bloggs", "SHAMAN", "Dwarf", 60, None), ("Trev", "Swift", "ROGUE", "Human", 60, None),
+            ("Wayne", "Kerr", "HUNTER", "NightElf", 60, "Light Fingers Inc"), ("Jodie", "Fenn", "WARLOCK", "Human", 60, None),
+            ("Gary", "Gumtree", "PRIEST", "Human", 52, None)]
+    for first, sur, cls, race, lvl, guild in BOOK:
+        sim.add_pug(first, sur, cls, race, lvl, guild=guild)
+    fulls = [f + " " + s for f, s, *_ in BOOK]
+    for c in sim.clients:
+        seed_met(c, fulls)
+    # who Spencer's seen about lately (the Pug finder goes by this first)
+    spencer.lua("local m, t = Greenfields.cdb.pugs.met, GetServerTime() local ago = { mick_dundee = 300, kev_bloggs = 900, "
+                "narelle_fox = 1500, davo_larrikin = 7200, tazza_nguyen = 9000, shaz_dunn = 20000, narelle_kerr = 30000, "
+                "trev_swift = 40000, randy_mcgee = 50000, wayne_kerr = 600, jodie_fenn = 700, gary_gumtree = 800 } "
+                "for id, a in pairs(ago) do m[id].seen = t - a m[id].last = t - a end")
+    VOTES = {"Spencer": [("Mick Dundee", 1, ["tank", "tactics"]), ("Davo Larrikin", 1, ["healer"]), ("Shaz Dunn", 1, ["healer"]),
+                         ("Narelle Fox", 1, ["ranged"]), ("Trev Swift", 1, []), ("Wayne Kerr", -1, ["ninja"]), ("Gary Gumtree", 1, ["healer"])],
+             "Bazza": [("Mick Dundee", 1, ["tank", "snacks"]), ("Davo Larrikin", 1, []), ("Shaz Dunn", 1, []), ("Narelle Fox", 1, []),
+                       ("Narelle Kerr", 1, ["melee"]), ("Kev Bloggs", 1, ["healer"]), ("Trev Swift", 1, []), ("Wayne Kerr", -1, ["afk"])],
+             "Shazza": [("Mick Dundee", 1, ["tactics"]), ("Tazza Nguyen", 1, ["ranged", "pumps"]), ("Shaz Dunn", -1, ["mouthy"]),
+                        ("Trev Swift", -1, ["ninja"]), ("Jodie Fenn", -1, ["mouthy"])]}
+    refusedv = []
+    for c in sim.clients:
+        for full, v, tg in VOTES[c.name]:
+            r = rate(c, full, v, *tg)
+            if r != [True]:
+                refusedv.append((c.name, full, r))
+    sim.advance(10)
+    check("book: everyone's votes went in", not refusedv, refusedv)
+    e = entry(shazza, "mick_dundee") or {}
+    check("book: Mick's three kudos make him Great, and he tanks", counts(shazza, "mick_dundee") == [3, 3, 0] and e.get("half") == 4.5
+          and e.get("role") == "tank" and e.get("top") == [5, 8], {k: e.get(k) for k in ("n", "half", "role", "top")})
+    e = entry(spencer, "trev_swift") or {}
+    check("book: Trev's flagged as a ninja looter", e.get("half") == 3.5 and e.get("ninja") is True and e.get("warn") == "Ninja looter",
+          {k: e.get(k) for k in ("half", "ninja", "warn")})
+    e = entry(spencer, "kev_bloggs") or {}
+    check("book: just one vote", e.get("oneWord") is True and e.get("half") == 4.0, {k: e.get(k) for k in ("oneWord", "half")})
+    e = entry(spencer, "randy_mcgee") or {}
+    check("book: no role votes, a guess from the class", e.get("role") is None and e.get("roleGuess") == "melee" and e.get("guessed") is True,
+          {k: e.get(k) for k in ("role", "roleGuess", "guessed")})
+    e = entry(spencer, "kylie_pike") or {}
+    check("book: met, never rated", e.get("metOnly") is True and e.get("n") == 0 and e.get("half") is None, {k: e.get(k) for k in ("metOnly", "n")})
+    order = [x.get("id") for x in lst(spencer.eval_json("(function() local o = {} for _, e in ipairs(Greenfields.Pugs:Book().list) do "
+                                                         "o[#o + 1] = { id = e.id } end return o end)()"))]
+    check("book: best first, ties by more votes, then newest, then name; unrated last",
+          order[:3] == ["mick_dundee", "davo_larrikin", "narelle_fox"] and order.index("shaz_dunn") < order.index("trev_swift")
+          and order.index("jodie_fenn") < order.index("wayne_kerr") and order[-1] == "kylie_pike", order)
+
+    # --- Pug finder: who's on the list ----------------------------------------------------------------
+    def cands(c, opts=None):
+        return [x.get("id") for x in lst(c.eval_json("(function() local o = {} for _, e in ipairs(Greenfields.Pugs:RingCandidates(%s)) do "
+                                                      "o[#o + 1] = { id = e.id } end return o end)()" % L(opts or {})))]
+
+    c0 = cands(spencer)
+    check("candidates: 3 stars or better, more kudos than pleb, 60s, seen lately first",
+          c0 == ["mick_dundee", "kev_bloggs", "narelle_fox", "davo_larrikin", "tazza_nguyen", "shaz_dunn", "narelle_kerr", "trev_swift", "randy_mcgee"], c0)
+    check("candidates: 4.5 stars and up", cands(spencer, {"min": 4.5}) == ["mick_dundee", "narelle_fox", "davo_larrikin"], cands(spencer, {"min": 4.5}))
+    check("candidates: not just 60s brings in Gary", "gary_gumtree" in cands(spencer, {"lvl60": False}))
+    check("candidates: healers (voted, or by class)", cands(spencer, {"role": "healer"}) == ["kev_bloggs", "davo_larrikin", "shaz_dunn"],
+          cands(spencer, {"role": "healer"}))
+    check("candidates: the search goes on guild too", cands(spencer, {"search": "Mandurah"}) == ["tazza_nguyen"], cands(spencer, {"search": "Mandurah"}))
+    group(["Spencer", "Mick Dundee"])
+    sim.advance(3)
+    check("candidates: not anyone in my group", "mick_dundee" not in cands(spencer), cands(spencer))
+    leave()
+    spencer.lua("local m, t = Greenfields.cdb.pugs.met.mick_dundee, GetServerTime() m.seen = t - 300 m.last = t - 300")
+    check("candidates: the Plebs and SuperPlebs never", not set(cands(spencer, {"min": 1})) & {"wayne_kerr", "jodie_fenn", "bazza_smith"})
+    msg = spencer.eval_json("Greenfields.Pugs:RingMessage({})")
+    check("message: no raid up, the plain one", msg == "Hi {first}, Greenfields are filling a group. Interested? Reply yes and I'll send an invite.", msg)
+    check("whisper: Shazza's not a manager", shazza.eval_json("{Greenfields.Pugs:CanRing()}") == [False, "notmanager"])
+    n0 = len(whispers(shazza))
+    check("whisper: and her Ring sends nothing", shazza.eval_json("(function() local s, why = Greenfields.Pugs:Ring({'mick_dundee'}) return { s, why } end)()")
+          == [0, "notmanager"] and len(whispers(shazza)) == n0)
+
+    # --- the tab, with a book in it --------------------------------------------------------------------
+    spencer.lua("Greenfields.UI:OpenMain('roster', 'pugs')")
+    sim.advance(1)
+
+    def listed(c):
+        return [x.get("id") for x in lst(c.eval_json("(function() local o = {} for _, e in ipairs(%s.list.items) do o[#o + 1] = { id = e.id } end "
+                                                      "return o end)()" % V))]
+
+    allv = listed(spencer)
+    check("tab: everyone in the book is listed", len(allv) == len(order) and set(allv) == set(order), (len(allv), len(order)))
+    check("tab: the Pug finder's live now", spencer.eval_json(V + ".ringBtn:IsEnabled() and true or false") is True)
+    row = spencer.eval_json("(function() local r = %s.list.rows[1] return { r.name:GetText(), r.sub:GetText(), r.score:GetText(), r.tier:GetText(), "
+                            "r.counts:GetText(), r.seen:GetText(), r.tags[1]:IsShown() and r.tags[1].label:GetText() or '' } end)()" % V)
+    check("tab: a row says who, what, how many stars, the votes, the tags and when", row and "Mick Dundee" in row[0] and "60 Warrior" in row[1]
+          and "Brick Dunny" in row[1] and row[2] == "4.5" and row[3] == "Great" and row[4] == "3 kudos"
+          and row[5] == "Seen 5 min ago" and row[6] == "Knows the fights x2", row)
+    sub = spencer.eval_json(PAGE + ".header.sub:GetText()") or ""
+    check("tab: the header says how many", "in the book" in sub and "rated" in sub, sub)
+    check("layout ok: the tab", not layout_issues(spencer), layout_issues(spencer))
+    render(spencer, "pugs-tab")
+    # hover a row: the voters, tags, my vote, when we met
+    spencer.Game.CursorTo(spencer.G.Greenfields.UI.pages.roster.frame.views.pugs.list.rows[1])
+    spencer.MOCK.UserEnter(spencer.G.Greenfields.UI.pages.roster.frame.views.pugs.list.rows[1])
+    tl = " / ".join(tip_lines(spencer))
+    check("tab: the row's tooltip names the voters, the tags, my vote and when we met",
+          "4.5 stars" in tl and "Bazza, Shazza, Spencer" in tl.replace(" and ", ", ") and "Tank" in tl and "x2" in tl
+          and "Your vote" in tl and "Last grouped" in tl, tl)
+    render(spencer, "pugs-tab-tooltip", crop="(screen)")
+    spencer.MOCK.UserLeave(spencer.G.Greenfields.UI.pages.roster.frame.views.pugs.list.rows[1])
+    spencer.lua("GameTooltip:Hide()")
+    # the filters
+    spencer.lua(V + ".stars:Select('3')")
+    sim.advance(0.3)
+    f3 = listed(spencer)
+    check("filter: 3+ stars", set(f3) == set(c0) | {"gary_gumtree"}, f3)
+    summ = spencer.eval_json(V + ".summary:GetText()") or ""
+    check("filter: the summary says what's on", summ.startswith("10 of %d pugs: 3+ stars." % len(allv)), summ)
+    check("filter: Clear's up", shown(spencer, V + ".clear") is True)
+    spencer.lua(V + ".role:Select('healer')")
+    sim.advance(0.3)
+    check("filter: 3+ healers", set(listed(spencer)) == {"kev_bloggs", "davo_larrikin", "shaz_dunn", "gary_gumtree"}, listed(spencer))
+    check("filter: says healers", "healers" in (spencer.eval_json(V + ".summary:GetText()") or ""))
+    click(spencer, V + ".lvl")
+    sim.advance(0.3)
+    check("filter: 60s only", set(listed(spencer)) == {"kev_bloggs", "davo_larrikin", "shaz_dunn"}, listed(spencer))
+    render(spencer, "pugs-tab-filtered")
+    click(spencer, V + ".clear")
+    sim.advance(0.3)
+    check("filter: Clear brings everyone back", len(listed(spencer)) == len(allv) and shown(spencer, V + ".clear") is False)
+    spencer.lua(V + ".stars:Select('4')")
+    sim.advance(0.3)
+    check("filter: 4+ stars", set(listed(spencer)) == {"mick_dundee", "davo_larrikin", "narelle_fox", "tazza_nguyen", "narelle_kerr", "kev_bloggs",
+                                                        "randy_mcgee", "gary_gumtree"}, listed(spencer))
+    spencer.lua(V + ".stars:Select('unrated')")
+    sim.advance(0.3)
+    check("filter: unrated", set(listed(spencer)) == {"kylie_pike"}, listed(spencer))
+    spencer.lua(V + ".stars:Select('plebs')")
+    sim.advance(0.3)
+    check("filter: the plebs", set(listed(spencer)) == {"wayne_kerr", "jodie_fenn", "bazza_smith"}, listed(spencer))
+    click(spencer, V + ".clear")
+    type_text(sim, spencer, spencer.G.Greenfields.UI.pages.roster.frame.views.pugs.search, "Mandurah")
+    sim.advance(0.5)
+    check("filter: search finds a guild", listed(spencer) == ["tazza_nguyen"], listed(spencer))
+    click(spencer, V + ".clear")
+    spencer.lua(V + ".search:ClearFocus()")
+    sim.advance(0.3)
+    chips = lst(spencer.eval_json("(function() local o = {} for k, b in pairs(%s.chips) do if b:IsShown() then o[#o + 1] = k end end "
+                                  "table.sort(o) return o end)()" % V))
+    check("chips: one a class", chips == sorted({"WARRIOR", "PALADIN", "MAGE", "DRUID", "HUNTER", "ROGUE", "SHAMAN", "WARLOCK", "PRIEST"}), chips)
+    click(spencer, V + ".chips.ROGUE")
+    sim.advance(0.3)
+    check("chips: a click shows one class", set(listed(spencer)) == {"randy_mcgee", "narelle_kerr", "trev_swift"}, listed(spencer))
+    click(spencer, V + ".chips.ROGUE")
+    sim.advance(0.3)
+    check("chips: again and everyone's back", len(listed(spencer)) == len(allv))
+    spencer.lua("Greenfields.db.settings.pugsUI.sort = 'name' %s:Render(true)" % V)
+    sim.advance(0.3)
+    byname = listed(spencer)
+    names_sorted = sorted(byname, key=lambda i: (spencer.eval_json("Greenfields.Pugs:Get(%s).name" % L(i)) or i).lower())
+    check("sort: by name", byname == names_sorted, byname)
+    spencer.lua("Greenfields.db.settings.pugsUI.sort = 'seen' %s:Render(true)" % V)
+    sim.advance(0.3)
+    check("sort: seen lately", listed(spencer)[:2] == ["mick_dundee", "wayne_kerr"], listed(spencer)[:4])
+    spencer.lua("Greenfields.db.settings.pugsUI.sort = 'stars' %s:Render(true)" % V)
+    sim.advance(0.3)
+    # the open tab keeps itself up to date: a vote from Bazza turns up without anyone refreshing
+    rate(bazza, "Gary Gumtree", 1)
+    sim.advance(2)
+    gary = spencer.eval_json("(function() for _, r in ipairs(%s.list.rows) do if r:IsShown() and r.entry and r.entry.id == 'gary_gumtree' "
+                             "then return r.counts:GetText() end end end)()" % V)
+    check("tab: a vote from another client shows up by itself", gary == "2 kudos", gary)
+    # the window at its smallest and biggest
+    mf = main_frame(spencer)
+    for w, h in ((900, 580), (1400, 900)):
+        mf.SetSize(mf, w, h)
+        spencer.MOCK.Flush()
+        sim.advance(0.5)
+        check("layout ok: the tab at %dx%d" % (w, h), not layout_issues(spencer), layout_issues(spencer))
+        if w == 900:
+            render(spencer, "pugs-tab-900")
+    mf.SetSize(mf, 1040, 680)
+    spencer.MOCK.Flush()
+    sim.advance(0.5)
+
+    # the list's menu: Kudos and tags from the tab
+    spencer.lua("Greenfields.PugsUI.Menu(Greenfields.Pugs:Get('tazza_nguyen'))")
+    sim.advance(0.1)
+
+    def menu_rows(c):
+        return [str(x) for x in lst(c.eval_json("(function() local o = {} for _, r in ipairs(GreenfieldsMenu.rows) do if r:IsShown() then "
+                                                "o[#o + 1] = r.text:GetText() or '' end end return o end)()"))]
+
+    def menu_click(c, text):
+        return c.lua_hw("for _, r in ipairs(GreenfieldsMenu.rows) do if r:IsShown() and r.text:GetText() == %s then r:Click() return true end end "
+                        "return false" % L(text))
+
+    mr = menu_rows(spencer)
+    check("menu: Kudos, Pleb, Tags, Whisper, Invite, Mark as yes, and the officers' items",
+          all(any(x in t for t in mr) for x in ("Kudos", "Pleb", "Tags...", "Whisper", "Invite", "Mark as yes", "Don't whisper", "Clear their ratings", "Voters...")), mr)
+    render(spencer, "pugs-tab-menu", crop="(screen)")
+    menu_click(spencer, "Kudos")
+    sim.advance(1)
+    e = entry(spencer, "tazza_nguyen") or {}
+    check("menu: Kudos lands, with the role they're known for", (e.get("mine") or {}).get("v") == 1 and (e.get("mine") or {}).get("tg") == 8
+          and e.get("n") == 2, e.get("mine"))
+    spencer.lua("Greenfields.PugsUI.Menu(Greenfields.Pugs:Get('tazza_nguyen'))")
+    menu_click(spencer, "Tags...")
+    sim.advance(0.1)
+    mr = menu_rows(spencer)
+    check("menu: the tags that go with kudos", any("Pumps" in t for t in mr) and not any("Toxic" in t for t in mr), mr)
+    menu_click(spencer, "Pumps")
+    sim.advance(1)
+    tg = ((entry(spencer, "tazza_nguyen") or {}).get("mine") or {}).get("tg") or 0
+    check("menu: a tag goes on", tg == 8 + 32, tg)
+    spencer.lua("Greenfields.UI:CloseMenu()")
+    spencer.lua("Greenfields.PugsUI.Menu(Greenfields.Pugs:Get('tazza_nguyen'))")
+    menu_click(spencer, "Take my vote back")
+    sim.advance(1)
+    check("menu: Take my vote back", (entry(spencer, "tazza_nguyen") or {}).get("mine") is None and counts(spencer, "tazza_nguyen")[0] == 1)
+    spencer.lua("Greenfields.PugsUI.Menu(Greenfields.Pugs:Get('jodie_fenn'))")
+    menu_click(spencer, "Clear their ratings")
+    sim.advance(0.3)
+    check("menu: Clear asks first", shown(spencer, "GreenfieldsModal") is True)
+    click(spencer, "GreenfieldsModal.dialog.buttons[2]")
+    sim.advance(5)
+    check("menu: and Jodie Fenn starts again unrated, everywhere", [counts(c, "jodie_fenn")[0] for c in sim.clients] == [0, 0, 0],
+          [counts(c, "jodie_fenn") for c in sim.clients])
+    shazza.lua("Greenfields.PugsUI.Menu(Greenfields.Pugs:Get('mick_dundee'))")
+    mr = menu_rows(shazza)
+    check("menu: a member gets no officers' items", not any(x in t for t in mr for x in ("Don't whisper", "Clear their ratings")), mr)
+    shazza.lua("Greenfields.UI:CloseMenu()")
+
+    # --- the Pug finder: Send from the click, five at a time, to full names -------------------------------
+    sim.chat_routed.clear()
+    click(spencer, V + ".ringBtn")
+    sim.advance(0.5)
+    check("panel: the Pug finder button opens it", shown(spencer, RP) is True)
+    items = lst(spencer.eval_json("(function() local o = {} for _, e in ipairs(GreenfieldsRingPanel.items) do "
+                                  "o[#o + 1] = { e.id, GreenfieldsRingPanel.ticked[e.id] == true } end return o end)()"))
+    check("panel: the list, frozen in order, everyone ticked but the ninja looter", [i[0] for i in items] == c0
+          and [i[0] for i in items if not i[1]] == ["trev_swift"], items)
+    check("panel: the bits", spencer.eval_json("{%s.title:GetText(), %s.threshold.buttons[1].label:GetText(), %s.threshold.buttons[2].label:GetText(), "
+                                               "%s.threshold.buttons[3].label:GetText(), %s.lvl:GetChecked()}" % ((RP,) * 5))
+          == ["Pug finder", "3 stars and up", "3.5 stars and up", "4.5 stars and up", True])
+    check("panel: the message is filled in", spencer.eval_json(RP + ".msg:GetText()") == msg)
+    check("panel: Send says how many and how many after", spencer.eval_json(RP + ".send.label:GetText()") == "Send to 5 (3 left)",
+          spencer.eval_json(RP + ".send.label:GetText()"))
+    st = spencer.eval_json("(function() for i, r in ipairs(GreenfieldsRingPanel.rows) do if r.item and r.item.id == 'trev_swift' then "
+                           "return { r.status:GetText(), r.warn:IsShown() } end end end)()")
+    check("panel: the ninja looter says why he's unticked", st and "Ninja looter" in (st[0] or "") and st[1] is True, st)
+    check("layout ok: the panel", not layout_issues(spencer), layout_issues(spencer))
+    render(spencer, "pugs-ring", crop=RP)
+    n0 = len(whispers(spencer))
+    spencer.lua("Greenfields.PugsUI:OpenRing() GreenfieldsRingPanel:Refresh()")
+    sim.advance(11)
+    check("panel: opening it, its refreshes and its timers send nothing", len(whispers(spencer)) == n0)
+    spencer.MOCK.UserType(spencer.G[RP].msg, "Hi {first}, raid tonight? Reply yes|", True)
+    click(spencer, RP + ".send")
+    sim.advance(1)
+    w = whispers(spencer)[n0:]
+    check("whisper: one click sends five", len(w) == 5, len(w))
+    check("whisper: every one from the click", w and all(x.get("hw") for x in w), [x.get("hw") for x in w])
+    check("whisper: to full names", w and all(re.match(r"^[A-Z][a-z]+ [A-Z][A-Za-z]+$", x.get("target") or "") for x in w), [x.get("target") for x in w])
+    check("whisper: {first} filled in, no |", w and w[0].get("text") == "Hi Mick, raid tonight? Reply yes" and all("|" not in x["text"] for x in w),
+          [x.get("text") for x in w][:2])
+    check("whisper: the first five on the list", [x.get("target") for x in w] == ["Mick Dundee", "Kev Bloggs", "Narelle Fox", "Davo Larrikin", "Tazza Nguyen"],
+          [x.get("target") for x in w])
+    sim.advance(1)
+    stat = [spencer.eval_json("Greenfields.Pugs:RingStatus(%s)" % L(i)) for i in c0[:5]]
+    check("whisper: they were all delivered", stat == ["got"] * 5, stat)
+    check("panel: and says so", (spencer.eval_json(RP + ".note:GetText()") or "").startswith("5 sent. 5 delivered"),
+          spencer.eval_json(RP + ".note:GetText()"))
+    check("panel: Send's on to the rest", spencer.eval_json(RP + ".send.label:GetText()") == "Send to 3", spencer.eval_json(RP + ".send.label:GetText()"))
+    st = bazza.eval_json("GreenfieldsDB.pugs.rang.mick_dundee")
+    check("stamps: the guild hears who's been whispered, and by who", tbl(st).get("by") == "Spencer", st)
+    check("stamps: so nobody whispers them twice", not set(cands(bazza)) & set(c0[:5]), cands(bazza))
+    check("whisper: whispered lately, not a candidate", not set(cands(spencer)) & set(c0[:5]), cands(spencer))
+    click(spencer, RP + ".send")
+    sim.advance(2)
+    w = whispers(spencer)[n0:]
+    check("whisper: the next click sends the rest", len(w) == 8 and [x.get("target") for x in w][5:] == ["Shaz Dunn", "Narelle Kerr", "Randy McGee"],
+          [x.get("target") for x in w])
+    check("whisper: the batch stays at five when every whisper's answered", spencer.eval_json("Greenfields.Pugs.T.RING_BATCH") == 5)
+    render(spencer, "pugs-ring-sent", crop=RP)
+    bazza.lua("Greenfields.PugsUI:OpenRing()")
+    sim.advance(0.5)
+    st = bazza.eval_json("(function() for i, r in ipairs(GreenfieldsRingPanel.rows) do if r.item and r.item.id == 'mick_dundee' then "
+                         "return r.status:GetText() end end end)()")
+    check("panel: Bazza sees who Spencer whispered", st and "Sent by" in st and "Spencer" in st, st)
+    bazza.lua("GreenfieldsRingPanel:Hide()")
+    # six hours is a long wait: RING_GAP down to a minute on Bazza's client
+    shrink(bazza, RING_GAP=60)
+    sim.advance(61)
+    check("stamps: after RING_GAP they can be whispered again", set(c0[:5]) <= set(cands(bazza)), cands(bazza))
+    shrink(bazza, RING_GAP=21600)
+
+    # --- replies -------------------------------------------------------------------------------------------
+    def replied(c, i):
+        return tbl(c.eval_json("GreenfieldsDB.pugs.replied[%s]" % L(i)))
+
+    sim.pug_whisper(spencer, "Randy McGee", "yeah mate inv", sender="Randy")
+    sim.advance(1)
+    check("reply: matched on the GUID, whatever the name", replied(spencer, "randy_mcgee").get("yes") is True
+          and spencer.eval_json("Greenfields.Pugs:RingStatus('randy_mcgee')") == "keen", replied(spencer, "randy_mcgee"))
+    t = [x for x in toasts(spencer) if x.get("title") == "Randy McGee said yes"]
+    check("reply: a toast with what they said", t and "yeah mate inv" in (t[-1].get("text") or ""), toasts(spencer)[-2:])
+    sim.pug_whisper(spencer, "Narelle Fox", "yep", sender="Narelle", guid=None)
+    sim.advance(1)
+    check("reply: two Narelles whispered, a bare Narelle is nobody's", not replied(spencer, "narelle_fox") and not replied(spencer, "narelle_kerr"))
+    sim.pug_whisper(spencer, "Kev Bloggs", "yep", sender="Kev-Arugal", guid=None)
+    sim.advance(1)
+    check("reply: one Kev whispered and no guildie Kev: matched on the first name", replied(spencer, "kev_bloggs").get("yes") is True
+          and spencer.eval_json("Greenfields.Pugs.diag.sender") == "First-Realm")
+    sim.pug_whisper(spencer, "Davo Larrikin", "yep", sender="Davo", guid=None)
+    sim.advance(1)
+    check("reply: a bare Davo could be guildie Davo: ignored", not replied(spencer, "davo_larrikin"))
+    sim.pug_whisper(spencer, "Mick Dundee", "nah", sender="Mick Dundee-Arugal", guid=None)
+    sim.advance(2)
+    check("reply: matched on the full name, realm and all", replied(spencer, "mick_dundee").get("text") == "nah"
+          and not replied(spencer, "mick_dundee").get("yes"))
+    check("reply: a plain no is a week off, not Don't whisper", spencer.eval_json("GreenfieldsDB.pugs.saidNo.mick_dundee ~= nil and GreenfieldsDB.pugs.noRing.mick_dundee == nil") is True
+          and spencer.eval_json("Greenfields.Pugs:RingStatus('mick_dundee')") == "replied")
+    check("reply: and the guild hears it", bazza.eval_json("GreenfieldsDB.pugs.saidNo.mick_dundee ~= nil") is True
+          and "mick_dundee" not in cands(bazza, {"includeRung": True}))
+    sim.pug_whisper(spencer, "Tazza Nguyen", "who is this")
+    sim.advance(1)
+    check("reply: neither yes nor no is just a reply", replied(spencer, "tazza_nguyen").get("text") == "who is this"
+          and spencer.eval_json("Greenfields.Pugs:RingStatus('tazza_nguyen')") == "replied" and not replied(spencer, "tazza_nguyen").get("yes"))
+    sec0 = ev(spencer, "Greenfields.Pugs.diag.replySecret")
+    spencer.Game.SetSecret("chat", True)
+    sim.pug_whisper(spencer, "Shaz Dunn", "yes")
+    sim.advance(1)
+    spencer.Game.SetSecret("chat", False)
+    check("reply: hidden text is left alone", not replied(spencer, "shaz_dunn") and ev(spencer, "Greenfields.Pugs.diag.replySecret") > sec0,
+          (replied(spencer, "shaz_dunn"), sec0, ev(spencer, "Greenfields.Pugs.diag.replySecret")))
+    yes = ["y", "ye", "yes", "yep", "yeah", "yeh", "keen", "sure", "ok", "okay", "inv", "invite", "+", "1", "on my way", "omw",
+           "Yeah mate, inv pls", "+1", "nah yeah", "no worries"]
+    no = ["no", "nah", "nope", "stop", "not interested", "stop whispering", "yeah nah", "stop whispering me", "Nah cheers", "maybe later"]
+    got = {x: spencer.eval_json("{Greenfields.Pugs.Classify(%s)}" % L(x)) for x in yes + no + ["who is this"]}
+    wrong = {x: v for x, v in got.items() if v != ([True, False] if x in yes else [False, True] if x in no else [False, False])}
+    check("reply: the yes and no lists", not wrong, wrong)
+    spencer.lua("Greenfields.Pugs:MarkKeen('narelle_fox')")
+    check("Mark as yes: for in a dungeon, where replies come hidden", spencer.eval_json("Greenfields.Pugs:RingStatus('narelle_fox')") == "keen")
+    check("don't whisper: officers only", shazza.eval_json("{Greenfields.Pugs:NoRing('trev_swift')}") == [False, "notofficer"])
+    r = bazza.eval_json("{Greenfields.Pugs:NoRing('trev_swift')}")
+    sim.advance(2)
+    check("don't whisper: an officer's call goes round", r == [True] and spencer.eval_json("GreenfieldsDB.pugs.noRing.trev_swift ~= nil") is True)
+
+    # --- invites ---------------------------------------------------------------------------------------------
+    spencer.lua("Greenfields.PugsUI:OpenRing()")
+    sim.advance(0.5)
+    check("invite: the yeses counted", spencer.eval_json(RP + ".inviteKeen.label:GetText()") == "Invite who said yes (3)",
+          spencer.eval_json(RP + ".inviteKeen.label:GetText()"))
+    fn = spencer.eval_json("(function() for i, t in ipairs(Greenfields_PugToasts) do if t.title == 'Randy McGee said yes' then return i end end end)()")
+    i0 = len(sim.invites)
+    spencer.lua_hw("Greenfields_PugToastFns[%d]()" % fn)
+    sim.advance(1)
+    check("invite: a click on the reply's toast invites them, full name", [x["target"] for x in sim.invites[i0:]] == ["Randy McGee"],
+          sim.invites[i0:])
+    i0 = len(sim.invites)
+    sim.advance(121)
+    click(spencer, RP + ".inviteKeen")
+    sim.advance(1)
+    inv = sim.invites[i0:]
+    check("invite: solo, all three (four slots)", sorted(x["target"] for x in inv) == ["Kev Bloggs", "Narelle Fox", "Randy McGee"]
+          and all(x.get("pug") for x in inv), inv)
+    check("invite: says 'Invites sent', not 'invited'", (spencer.eval_json(RP + ".note:GetText()") or "").startswith("Invites sent to 3."),
+          spencer.eval_json(RP + ".note:GetText()"))
+    i0 = len(sim.invites)
+    click(spencer, RP + ".inviteKeen")
+    sim.advance(1)
+    check("invite: not twice in two minutes", len(sim.invites) == i0)
+    group(["Spencer", "Bazza", "Shazza"])
+    sim.advance(121)
+    click(spencer, RP + ".inviteKeen")
+    sim.advance(1)
+    inv = sim.invites[i0:]
+    check("invite: a party of three has room for two", len(inv) == 2, inv)
+    note = spencer.eval_json(RP + ".note:GetText()") or ""
+    check("invite: the rest need a raid, and it says so", "Invites sent to 2." in note and "Make it a raid" in note and shown(spencer, RP + ".raid") is True, note)
+    render(spencer, "pugs-ring-raid", crop=RP)
+    click(spencer, RP + ".raid")
+    sim.advance(1)
+    check("invite: 'Make it a raid' turns the party into one", sim.group and sim.group["kind"] == "raid")
+    sim.advance(121)
+    i0 = len(sim.invites)
+    r = hw(spencer, "local s, why, raid = Greenfields.Pugs:InviteKeen({ 'randy_mcgee', 'kev_bloggs', 'narelle_fox' }) "
+                       "return tostring(s) .. ':' .. tostring(why) .. ':' .. tostring(raid)")
+    sim.advance(1)
+    check("invite: in a raid there's room (40 when no raid's up)", r == "3:nil:false" and len(sim.invites) == i0 + 3, r)
+    group(["Spencer", "Randy McGee"])
+    sim.advance(121)
+    r = hw(spencer, "local s, why = Greenfields.Pugs:InviteKeen({ 'randy_mcgee' }) return tostring(s) .. ':' .. tostring(why)")
+    check("invite: nobody already in the group", r == "0:none", r)
+    group(["Bazza", "Spencer"], leader="Bazza")
+    r = hw(spencer, "local s, why = Greenfields.Pugs:InviteKeen({ 'kev_bloggs' }) return tostring(s) .. ':' .. tostring(why)")
+    check("invite: not without lead or assist", r == "0:notlead", r)
+    click(spencer, RP + ".inviteKeen")
+    sim.advance(0.5)
+    check("invite: the panel says why", "lead or assist" in (spencer.eval_json(RP + ".note:GetText()") or ""), spencer.eval_json(RP + ".note:GetText()"))
+    leave()
+    click(spencer, RP + ".close")
+    sim.advance(0.5)
+    check("panel: Close shuts it", shown(spencer, RP) is False)
+
+    # --- what stops a whisper ------------------------------------------------------------------------------------
+    def ring(c, ids, hard=True):
+        code = "local s, why, left = Greenfields.Pugs:Ring(%s) return tostring(s) .. ':' .. tostring(why) .. ':' .. #left" % L(ids)
+        return hw(c, code) if hard else c.lua(code)
+
+    seed_met(spencer, ["Wally Walkabout"])
+    rate(spencer, "Wally Walkabout", 1)
+    rate(spencer, "Gary Gumtree", 1, "healer")
+    r = ring(spencer, ["wally_walkabout"])
+    sim.advance(1)
+    check("bounce: Wally's offline", r == "1:nil:0" and spencer.eval_json("Greenfields.Pugs:RingStatus('wally_walkabout')") == "bounced", r)
+    check("bounce: no 'sent' stamp, and he's left a while", spencer.eval_json("GreenfieldsDB.pugs.rang.wally_walkabout == nil and "
+                                                                               "GreenfieldsDB.pugs.bounced.wally_walkabout ~= nil") is True
+          and "wally_walkabout" not in cands(spencer))
+    sim.advance(3)
+    check("bounce: an answer's an answer, the batch stays at five", spencer.eval_json("Greenfields.Pugs.T.RING_BATCH") == 5)
+    # nothing comes back for one: one at a time from here
+    real_chat_to = sim.chat_to
+    sim.chat_to = lambda clients, event, *a: None if event == "CHAT_MSG_WHISPER_INFORM" else real_chat_to(clients, event, *a)
+    try:
+        r = ring(spencer, ["gary_gumtree"])
+        sim.advance(4)
+    finally:
+        sim.chat_to = real_chat_to
+    check("short: no answer for a whisper drops the batch to one", r == "1:nil:0" and spencer.eval_json("Greenfields.Pugs.T.RING_BATCH") == 1
+          and "only 0 of 1" in (spencer.eval_json("Greenfields.Pugs.diag.batchWhy") or ""), (r, spencer.eval_json("Greenfields.Pugs.diag.batchWhy")))
+    shrink(spencer, RING_BATCH=5)
+    spencer.lua("GreenfieldsDB.pugs.rang = {} GreenfieldsDB.pugs.replied = {} GreenfieldsDB.pugs.noRing = {} GreenfieldsDB.pugs.saidNo = {} "
+                "Greenfields.Pugs.ring.live = {}")
+    spencer.Game.BlockChat("WHISPER", True)
+    r1 = ring(spencer, ["narelle_kerr", "shaz_dunn"])
+    sim.advance(1)
+    r2 = ring(spencer, ["narelle_kerr"])
+    check("block: the game blocks one: the batch drops to one", spencer.eval_json("Greenfields.Pugs.T.RING_BATCH") == 1
+          and "SendChatMessage" in (spencer.eval_json("Greenfields.Pugs.diag.block") or ""), (r1, spencer.eval_json("Greenfields.Pugs.diag.block")))
+    check("block: the next Send says so and sends nothing", r2 == "0:blocked:1", r2)
+    check("block: a toast says so", any(t.get("title") == "Blocked" for t in toasts(spencer)))
+    spencer.Game.BlockChat("WHISPER", False)
+    r3 = ring(spencer, ["narelle_kerr", "shaz_dunn"])
+    check("block: then one at a time", r3 == "1:nil:1", r3)
+    sim.advance(4)
+    spencer.Game.SetChatLockdown(True)
+    sim.advance(0.5)
+    r = ring(spencer, ["shaz_dunn"])
+    check("lockdown: Ring won't", r == "0:lockdown:1", r)
+    spencer.lua("Greenfields.PugsUI:OpenRing()")
+    sim.advance(0.5)
+    check("lockdown: Send's greyed and says why", spencer.eval_json(RP + ".send:IsEnabled() and true or false") is False
+          and "Can't whisper from in here" in (spencer.eval_json(RP + ".note:GetText()") or ""), spencer.eval_json(RP + ".note:GetText()"))
+    render(spencer, "pugs-ring-lockdown", crop=RP)
+    spencer.Game.SetChatLockdown(False)
+    sim.advance(1)
+    check("lockdown: lifted, the panel knows without a click", "Can't whisper" not in (spencer.eval_json(RP + ".note:GetText()") or "")
+          and spencer.eval_json("{Greenfields.Pugs:CanRing()}") == [True], spencer.eval_json(RP + ".note:GetText()"))
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+    spencer.Game.SetCombat(True)
+    r = ring(spencer, ["shaz_dunn"])
+    spencer.Game.SetCombat(False)
+    check("combat: Ring won't", r == "0:combat:1", r)
+    n = spencer.eval_json("#GreenfieldsDB.pugs.log")
+    shrink(spencer, RING_CAP=n)
+    r = ring(spencer, ["shaz_dunn"])
+    check("cap: %d whispers in six hours is plenty" % n, r == "0:cap:1", r)
+    shrink(spencer, RING_CAP=25)
+
+    # --- the message from the next raid ------------------------------------------------------------------------
+    r = hw(spencer, "local ok = Greenfields.Raids:CreateEvent({ title = 'Hyjal Wednesday', instance = 'Hyjal Summit', "
+                       "time = GetServerTime() + 86400, duration = 10800 }, 1) return ok")
+    sim.advance(2)
+    m1 = spencer.eval_json("Greenfields.Pugs:RingMessage({ role = 'healer' })") or ""
+    m2 = spencer.eval_json("Greenfields.Pugs:RingMessage({})") or ""
+    check("message: a healer for the next raid, its day and server time", r is True and re.match(
+        r"^Hi \{first\}, Greenfields need a healer for Hyjal Summit (Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d{1,2}(:\d\d)?(am|pm) server time\. "
+        r"Interested\? Reply yes and I'll send an invite\.$", m1) is not None, m1)
+    check("message: no role, a hand", "Greenfields need a hand for Hyjal Summit" in m2, m2)
+    check("message: one line, 200 at most, ratings never in it", all(len(x) <= 200 and "\n" not in x and not re.search(r"star|kudos|pleb|rated|\bgood\b|\bgreat\b", x, re.I)
+                                                                     for x in (msg, m1, m2)))
+    spencer.lua(V + ".role:Select('healer')")
+    spencer.lua("Greenfields.PugsUI:OpenRing()")
+    sim.advance(0.5)
+    check("panel: the message follows the tab's role", spencer.eval_json(RP + ".msg:GetText()") == m1)
+    check("panel: and so does the list", set(x[0] for x in lst(spencer.eval_json(
+        "(function() local o = {} for _, e in ipairs(GreenfieldsRingPanel.items) do o[#o + 1] = { e.id } end return o end)()"))) <= {"kev_bloggs", "davo_larrikin", "shaz_dunn"})
+    spencer.lua("GreenfieldsRingPanel:Hide() " + V + ".role:Select('any')")
+    size = spencer.eval_json("Greenfields.Raids:Upcoming(1)[1].size")
+    full_raid = (["Spencer", "Bazza", "Shazza"] + [m[0] for m in FAKE_MEMBERS])[:size if isinstance(size, int) else 20]
+    group(full_raid, kind="raid")
+    sim.advance(121)
+    r = hw(spencer, "local s, why, raid = Greenfields.Pugs:InviteKeen({ 'narelle_kerr' }) "
+                       "return tostring(s) .. ':' .. tostring(why) .. ':' .. tostring(raid)")
+    check("invite: a raid's room comes from the raid that's up (%s, all here)" % size, r == "0:raidfull:false" and isinstance(size, int)
+          and size < 40, (r, size))
+    group(full_raid[:size - 1], kind="raid")
+    r = hw(spencer, "local s, why = Greenfields.Pugs:InviteKeen({ 'narelle_kerr' }) return tostring(s) .. ':' .. tostring(why)")
+    check("invite: one spot left, one invite", r == "1:nil", r)
+    leave()
+
+    # a member's panel: Send greyed, ask an officer
+    shazza.lua("Greenfields.PugsUI:OpenRing()")
+    sim.advance(0.5)
+    check("member: Send's greyed", shazza.eval_json(RP + ".send:IsEnabled() and true or false") is False)
+    check("member: ask an officer", shazza.eval_json(RP + ".note:GetText()") == "Ask an officer to use the Pug finder.", shazza.eval_json(RP + ".note:GetText()"))
+    render(shazza, "pugs-ring-member", crop=RP)
+    shazza.lua("GreenfieldsRingPanel:Hide()")
+
+    # --- the rating card, up close ------------------------------------------------------------------------
+    spencer.MOCK.HideSpecials(MAIN_FRAME)
+    spencer.lua("Greenfields.cdb.pugs.asks = {} Greenfields.Pugs:Invalidate()")
+    sim.advance(1)
+    slash(spencer, "pugs test")
+    sim.advance(0.5)
+    rows = prompt_rows(spencer)
+    check("/gf pugs test: the card with three made-up pugs", shown(spencer, PR) is True and len(rows) == 3, rows)
+
+    def chips(c, i):
+        return lst(c.eval_json("(function() local o = {} for _, ch in ipairs(GreenfieldsPugPrompt.rows[%d].chips) do "
+                               "o[#o + 1] = { ch.tag.key, ch.on == true } end return o end)()" % i))
+
+    def chip(c, i, key):
+        c.lua_hw("for _, ch in ipairs(GreenfieldsPugPrompt.rows[%d].chips) do if ch.tag.key == %s then ch:Click() end end" % (i, L(key)))
+
+    check("card: Done is greyed till someone's picked", spencer.eval_json(PR + ".done:IsEnabled() and true or false") is False)
+    click(spencer, PR + ".rows[1].kudos")
+    click(spencer, PR + ".rows[3].pleb")
+    sim.advance(0.3)
+    c1, c3 = chips(spencer, 1), chips(spencer, 3)
+    check("card: kudos brings the roles and the good words, the class's guess ticked", ["melee", True] in c1
+          and any(k == "tactics" for k, _ in c1) and not any(k == "ninja" for k, _ in c1), c1)
+    check("card: a pleb brings the bad words", any(k == "fire" for k, _ in c3) and not any(k == "pumps" for k, _ in c3), c3)
+    for key in ("tactics", "pumps", "value"):
+        chip(spencer, 1, key)
+    on1 = [k for k, on in chips(spencer, 1) if on]
+    check("card: three tags at most, the role included", on1 == ["melee", "tactics", "pumps"], on1)
+    check("card: Done's live once someone's picked", spencer.eval_json(PR + ".done:IsEnabled() and true or false") is True)
+    click(spencer, PR + ".rows[2].kudos")
+    chip(spencer, 2, "tank")
+    on2 = [k for k, on in chips(spencer, 2) if on]
+    check("card: one role a vote", on2 == ["tank"], on2)
+    click(spencer, PR + ".rows[2].kudos")
+    click(spencer, PR + ".rows[2].kudos")
+    on2 = [k for k, on in chips(spencer, 2) if on]
+    check("card: unpick and pick again, back to the guess", on2 == ["healer"], on2)
+    check("layout ok: the card", not layout_issues(spencer), layout_issues(spencer))
+    render(spencer, "pugs-prompt-test", crop=PR)
+    click(spencer, PR + ".good")
+    sim.advance(1)
+    check("test card: Kudos all shuts it and saves nothing", shown(spencer, PR) is False and asks(spencer) == []
+          and any("Nothing's saved" in (t.get("text") or "") for t in toasts(spencer)))
+
+    # a real ask from the end of a run: GF_PUG_ASK puts the card up, but never in a fight
+    def end_run(c, ids, z="Stockade", secs=1500):
+        c.lua("local s, m = Greenfields.Pugs.session, {} s.started = GetServerTime() - %d s.inInstance = true s.z = %s "
+              "for _, id in ipairs(%s) do local r = Greenfields.cdb.pugs.met[id] m[id] = { secs = %d, n = r and r.n, g = r and r.g } end "
+              "s.members = m Greenfields.Pugs:EndSession('test')" % (secs, L(z), L(ids), secs))
+
+    asked0 = spencer.eval_json("Greenfields_PugEvents.GF_PUG_ASK or 0")
+    spencer.Game.SetCombat(True)
+    end_run(spencer, ["kev_bloggs", "narelle_kerr", "tazza_nguyen"])
+    sim.advance(1)
+    check("ask: GF_PUG_ASK fires at the end of a run", spencer.eval_json("Greenfields_PugEvents.GF_PUG_ASK or 0") == asked0 + 1
+          and len(asks(spencer)) == 1, asks(spencer))
+    check("card: not in a fight", shown(spencer, PR) is False)
+    spencer.Game.SetCombat(False)
+    sim.advance(6)
+    check("card: up once the fight's over (Tazza's out: rated today, so muted)", shown(spencer, PR) is True
+          and sorted(prompt_rows(spencer)) == ["kev_bloggs", "narelle_kerr"], (shown(spencer, PR), prompt_rows(spencer)))
+    render(spencer, "pugs-prompt-ask", crop=PR)
+    aid = asks(spencer)[0]["id"]
+    for hold, on, off in (
+            ("a chat lockdown", lambda: spencer.Game.SetChatLockdown(True), lambda: spencer.Game.SetChatLockdown(False)),
+            ("the 60 ceremony", lambda: slash(spencer, "sixty test"), lambda: spencer.lua("GreenfieldsSixty.done:Click()")),
+            ("a Most Wanted poster", lambda: spencer.lua("local N = Greenfields.Nemesis N.realPopupShowing = N.PopupShowing "
+                                                         "N.PopupShowing = function() return true end"),
+             lambda: spencer.lua("local N = Greenfields.Nemesis N.PopupShowing = N.realPopupShowing N.realPopupShowing = nil"))):
+        click(spencer, PR + ".later")
+        sim.advance(1)
+        on()
+        sim.advance(4)
+        spencer.lua("Greenfields.PugsUI:Present(Greenfields.Pugs:Asks()[1])")
+        sim.advance(1)
+        up = shown(spencer, PR)
+        off()
+        sim.advance(6.5)
+        check("card: waits out %s, then comes up" % hold, up is False and shown(spencer, PR) is True, (up, shown(spencer, PR)))
+    # untouched for 30 s it goes; the ask waits
+    spencer.MOCK.hoverObject = None
+    spencer.Game.SetCursor(2, 2)
+    sim.advance(32)
+    a = asks(spencer)
+    check("card: untouched, it goes after 30 s; the ask waits", shown(spencer, PR) is False and len(a) == 1 and a[0].get("later"), a)
+    # Done: only who you picked
+    spencer.lua("Greenfields.PugsUI:Present(Greenfields.Pugs:Asks()[1], { force = true })")
+    sim.advance(0.5)
+    i = prompt_row(spencer, "kev_bloggs")
+    click(spencer, "%s.rows[%d].kudos" % (PR, i))
+    click(spencer, PR + ".done")
+    sim.advance(1)
+    check("Done: saves the picks, skips the rest", asks(spencer) == [] and ((entry(spencer, "kev_bloggs") or {}).get("mine") or {}).get("v") == 1
+          and (entry(spencer, "narelle_kerr") or {}).get("mine") is None, [asks(spencer), (entry(spencer, "kev_bloggs") or {}).get("mine")])
+    check("Done: a toast", any(t.get("title") == "Done" for t in toasts(spencer)))
+    # a raid's worth: four rows and "+2 more"; Escape is Later
+    ids6 = ["narelle_kerr", "tazza_nguyen", "jodie_fenn", "gary_gumtree", "kylie_pike", "bazza_smith"]
+    spencer.lua("Greenfields.cdb.pugs.met.narelle_kerr.mute = nil Greenfields.cdb.pugs.met.tazza_nguyen.mute = nil")
+    spencer.lua("table.insert(Greenfields.cdb.pugs.asks, { id = 'raid1', t = GetServerTime(), z = 'Hyjal Summit', secs = 9000, pugs = %s, people = {} })" % L(ids6))
+    spencer.lua("Greenfields.PugsUI:Present(Greenfields.Pugs:Asks()[1])")
+    sim.advance(1)
+    check("raid card: four rows", len(prompt_rows(spencer)) == 4, prompt_rows(spencer))
+    more = spencer.eval_json(PR + ".more:IsShown() and " + PR + ".more.label:GetText()")
+    check("U4: raid card: and '+2 more wait on the Pugs tab'", more == "+2 more wait on the Pugs tab", more)
+    click(spencer, PR + ".rows[3].pleb")
+    click(spencer, PR + ".rows[4].kudos")
+    sim.advance(0.3)
+    check("layout ok: the raid card", not layout_issues(spencer), layout_issues(spencer))
+    render(spencer, "pugs-prompt-raid", crop=PR)
+    spencer.MOCK.PressEscape()
+    sim.advance(0.6)
+    check("Escape: the card goes, the ask waits as Later", shown(spencer, PR) is False and (asks(spencer) or [{}])[0].get("later") is not None)
+    spencer.lua("Greenfields.PugsUI:Present(Greenfields.Pugs:Asks()[1], { force = true })")
+    sim.advance(0.5)
+    click(spencer, PR + ".more")
+    sim.advance(1)
+    check("'+2 more' opens the Pugs tab", shown(spencer, PR) is False and spencer.eval_json("Greenfields.UI:CurrentPage()") == "roster"
+          and page_tab(spencer) == "pugs")
+    check("tab: the waiting strip says where and how many", "Hyjal Summit, 6 pugs" in (spencer.eval_json(V + ".waiting.text:GetText()") or ""),
+          spencer.eval_json(V + ".waiting.text:GetText()"))
+    click(spencer, V + ".waiting.rate")
+    sim.advance(0.5)
+    check("tab: Rate brings the card back", shown(spencer, PR) is True)
+    click(spencer, PR + ".quiet")
+    sim.advance(1)
+    check("Not today: no more asks today, this one waits", (ev(spencer, "Greenfields.Pugs:Quieted()") or 0) > 86000 and len(asks(spencer)) == 1
+          and any(t.get("title") == "Not today" for t in toasts(spencer)))
+    spencer.lua("Greenfields.Pugs:Quiet(0) Greenfields.Pugs:Drop('raid1')")
+    sim.advance(0.5)
+
+    # --- tooltips and sightings ------------------------------------------------------------------------------
+    t0s = spencer.eval_json("GetServerTime()")
+    spencer.lua("Greenfields.cdb.pugs.met.randy_mcgee.seen = GetServerTime() - 9999")
+    spencer.Game.SetUnit("target", "Randy McGee")
+    sim.advance(0.5)
+    check("sighting: targeting a pug stamps them seen", (ev(spencer, "Greenfields.cdb.pugs.met.randy_mcgee.seen") or 0) >= t0s)
+
+    def unit_tip(c, token):
+        c.lua("GameTooltip:SetOwner(UIParent, 'ANCHOR_NONE') GameTooltip:SetUnit(%s) GameTooltip:Show()" % L(token))
+        lines = [str(x) for x in lst(c.eval_json("(function() local o = {} for i = 1, GameTooltip:NumLines() do local l = _G['GameTooltipTextLeft' .. i] "
+                                                 "o[#o + 1] = l and l:GetText() or '' end return o end)()"))]
+        c.lua("GameTooltip:Hide()")
+        return [x for x in lines if "icon_star" in x or "kudos" in x or "pleb" in x]
+
+    tip = unit_tip(spencer, "target")
+    check("tooltip: one line, an inline star, the score and the tier",
+          tip == ["|TInterface\\AddOns\\Greenfields\\Media\\icon_star_fill:12|t 4 Good (1 kudos)"], tip)
+    spencer.lua("Greenfields.db.settings.tooltipPugs = false")
+    check("tooltip: the setting turns it off", unit_tip(spencer, "target") == [])
+    spencer.lua("Greenfields.db.settings.tooltipPugs = true")
+    spencer.Game.SetUnit("target", "Kylie Pike")
+    check("tooltip: nothing for someone nobody's rated", unit_tip(spencer, "target") == [])
+    spencer.Game.SetUnit("target", "Bazza")
+    check("tooltip: nothing for a guildie", unit_tip(spencer, "target") == [])
+    spencer.Game.SetUnit("target", None)
+    shazza.lua("Greenfields.cdb.pugs.met.mick_dundee.seen = GetServerTime() - 9999")
+    shazza.Game.SetUnit("mouseover", "Mick Dundee")
+    sim.advance(0.5)
+    check("sighting: mousing over one stamps them too", (ev(shazza, "Greenfields.cdb.pugs.met.mick_dundee.seen") or 0) >= t0s)
+    shazza.Game.SetUnit("mouseover", None)
+
+    # --- the Residents tab still does what it did --------------------------------------------------------------
+    spencer.lua("Greenfields.UI:ShowPage('roster', 'residents')")
+    sim.advance(1)
+
+    def res_items(c):
+        return lst(c.eval_json("(function() local o = {} for _, e in ipairs(%s.list.items) do o[#o + 1] = { key = e.key, class = e.class, "
+                               "level = e.level, online = e.online and true or false, indent = e.indent and true or false } end return o end)()" % PAGE))
+
+    items = res_items(spencer)
+    tiles = spencer.eval_json("{ %s.tiles.total.value:GetText(), %s.tiles.online.value:GetText(), %s.tiles.addon.value:GetText(), #%s.entries }"
+                              % ((PAGE,) * 4))
+    check("residents: the tiles count the street", tiles and str(tiles[0]) == str(tiles[3]) and int(tiles[3]) > 20 and int(tiles[1]) >= 3
+          and int(tiles[2]) >= 3, tiles)
+    check("residents: everyone's listed", len(items) == int(tiles[3]), (len(items), tiles))
+    click(spencer, PAGE + ".mix.segs.WARRIOR")
+    sim.advance(0.3)
+    war = res_items(spencer)
+    check("residents: the class mix filters", war and all(x["class"] == "WARRIOR" for x in war) and len(war) < len(items), [x["key"] for x in war])
+    click(spencer, PAGE + ".mix.segs.WARRIOR")
+    sim.advance(0.3)
+    check("residents: and lets go", len(res_items(spencer)) == len(items))
+    tile = spencer.rt.eval("function() return %s.tiles.online end" % PAGE)()
+    spencer.Game.CursorTo(tile)
+    spencer.MOCK.UserClick(tile, "LeftButton")
+    sim.advance(0.3)
+    on = res_items(spencer)
+    check("residents: the Home now tile filters", on and all(x["online"] for x in on) and len(on) < len(items), len(on))
+    spencer.MOCK.UserClick(tile, "LeftButton")
+    sim.advance(0.3)
+    check("residents: click it again for everyone", len(res_items(spencer)) == len(items))
+    sort0 = spencer.eval_json("Greenfields.db.settings.residents.sort")
+    click(spencer, PAGE + ".cols.labels.level")
+    sim.advance(0.3)
+    lv = [x["level"] for x in res_items(spencer) if not x["indent"]]
+    check("residents: the Lvl column sorts", spencer.eval_json("Greenfields.db.settings.residents.sort") == "level" and lv == sorted(lv, reverse=True), lv)
+    click(spencer, PAGE + ".cols.labels.name")
+    sim.advance(0.3)
+    ks = [x["key"] for x in res_items(spencer) if not x["indent"]]
+    check("residents: the Resident column sorts", ks == sorted(ks), ks)
+    spencer.lua("Greenfields.db.settings.residents.sort = %s" % L(sort0))
+    type_text(sim, spencer, spencer.G.Greenfields.UI.pages.roster.frame.searchBox, "Baz")
+    sim.advance(0.6)
+    found = [x["key"] for x in res_items(spencer)]
+    check("residents: the search", "Bazza" in found and len(found) < len(items), found)
+    spencer.MOCK.UserType(spencer.G.Greenfields.UI.pages.roster.frame.searchBox, "", True)
+    spencer.lua(PAGE + ".searchBox:ClearFocus()")
+    sim.advance(0.6)
+    check("layout ok: Residents", not layout_issues(spencer), layout_issues(spencer))
+    render(spencer, "pugs-residents")
+
+    # --- settings, slash commands, the doctor -------------------------------------------------------------------
+    spencer.lua("Greenfields.UI:ShowPage('settings')")
+    sim.advance(0.5)
+    st = texts_under(spencer, "Greenfields.UI.pages.settings.frame")
+    check("settings: the Pugs section and its three switches", "pugs" in [x.lower() for x in st] and "Ask me to rate pugs after a group" in st
+          and "Stars on pugs' tooltips" in st and "Kudos and Pleb on the right-click menu (try it out first)" in st, [x for x in st if "ing" in x][:20])
+    spencer.lua("Greenfields.UI:HideMain()")
+    slash(spencer, "pugs")
+    sim.advance(0.5)
+    check("/gf pugs: the Pugs tab", spencer.eval_json("Greenfields.UI:CurrentPage()") == "roster" and page_tab(spencer) == "pugs")
+    slash(spencer, "pugs find")
+    sim.advance(0.5)
+    check("/gf pugs find: the Pug finder", shown(spencer, RP) is True)
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+    slash(spencer, "ring")
+    sim.advance(0.5)
+    check("/gf ring: gone (it's /gf pugs find now), no Pug finder", shown(spencer, RP) is False
+          and spencer.eval_json("Greenfields.slash.ring == nil") is True)
+    spencer.lua("GreenfieldsRingPanel:Hide()")
+    slash(spencer, "doctor")
+    lines = [str(x) for x in lst(spencer.eval_json("GreenfieldsDB.doctor.lines"))]
+    dl = [x for x in lines if x.startswith("Pugs")]
+    check("doctor: four Pugs lines", len(dl) == 4 and dl[0].startswith("Pugs: ") and dl[1].startswith("Pugs reads: ")
+          and dl[2].startswith("Pugs whispers: ") and dl[3].startswith("Pugs menu hooked: yes"), dl)
+    check("doctor: what it says", all(x in " ".join(dl) for x in ("met", "asks waiting", "complete", "incomplete", "no surname", "hidden",
+                                                                  "last sender came as", "sent (", "delivered", "offline", "batch size now", "last block")), dl)
+
+    # events, for anything else that wants to listen
+    ec = {e: spencer.eval_json("Greenfields_PugEvents and Greenfields_PugEvents[%s] or 0" % L(e))
+          for e in ("GF_PUGS_CHANGED", "GF_PUG_ASK", "GF_PUG_REPLIED", "GF_PUG_RING")}
+    check("events: GF_PUGS_CHANGED, GF_PUG_ASK, GF_PUG_REPLIED and GF_PUG_RING all fired", all(v and v > 0 for v in ec.values()), ec)
+
+    # --- housekeeping -------------------------------------------------------------------------------------------
+    met = lst(spencer.eval_json("(function() local o = {} for _, m in ipairs(Greenfields.Pugs:Met(30)) do o[#o + 1] = { m.id, m.last } end return o end)()"))
+    check("Met: the last month's, newest first", len(met) >= 12 and [m[1] for m in met] == sorted([m[1] for m in met], reverse=True), met[:3])
+    spencer.lua("local c, p, t = Greenfields.cdb.pugs, Greenfields.db.pugs, GetServerTime() "
+                "c.met.old_timer = { n = 'Old Timer', last = t - 31 * 86400, secs = 900 } "
+                "p.rang.old_timer = { t = t - 8 * 86400, by = 'Spencer' } p.replied.old_timer = { t = t - 8 * 86400, text = 'x' } "
+                "p.bounced.old_timer = t - 8 * 86400 p.rang.new_timer = { t = t - 3600, by = 'Spencer' } "
+                "table.insert(c.asks, { id = 'old', t = t - 86401, z = 'Stockade', secs = 900, pugs = { 'old_timer' } }) "
+                "Greenfields.Pugs:Prune()")
+    pr = spencer.eval_json("(function() local c, p = Greenfields.cdb.pugs, Greenfields.db.pugs return { c.met.old_timer == nil, p.rang.old_timer == nil, "
+                           "p.replied.old_timer == nil, p.bounced.old_timer == nil, p.rang.new_timer ~= nil, #c.asks == 0, c.met.randy_mcgee ~= nil } end)()")
+    check("prune: a month-old met record, a day-old ask and week-old whisper stamps go; the rest stay", pr == [True] * 7, pr)
+    spencer.lua("local m, t = Greenfields.cdb.pugs.met, GetServerTime() for i = 1, 310 do m['filler_' .. i] = { n = 'Filler Number' .. i, "
+                "last = t - 86400 - i, secs = 1 } end Greenfields.Pugs:Prune()")
+    pr = spencer.eval_json("(function() local m, n = Greenfields.cdb.pugs.met, 0 for _ in pairs(m) do n = n + 1 end "
+                           "return { n, m.filler_1 ~= nil, m.filler_310 == nil, m.randy_mcgee ~= nil } end)()")
+    check("prune: 300 met records at most, the oldest go", pr == [300, True, True, True], pr)
+    spencer.lua("local m = Greenfields.cdb.pugs.met for id in pairs(m) do if id:find('^filler_') then m[id] = nil end end Greenfields.Pugs:Invalidate()")
+    sim.advance(1)
+
+    # --- the fuzzer over the Pugs tab, with a book in it ---------------------------------------------------
+    stats = {}
+    spencer.MOCK.HideSpecials(MAIN_FRAME)
+    spencer.lua("Greenfields.UI:OpenMain('roster', 'pugs')")
+    sim.advance(0.5)
+    n0 = len(whispers(spencer))
+    e0 = len(collect_client_report(spencer)["errors"]) + len(collect_client_report(spencer)["addonErrors"])
+    fuzz_root(sim, spencer, "roster", "pugs", spencer.G.Greenfields.UI.pages.roster.frame, stats, "pugs-fuzz")
+    sim.advance(2)
+    rep = collect_client_report(spencer)
+    check("fuzz: clicking everything on the tab breaks nothing", len(rep["errors"]) + len(rep["addonErrors"]) == e0,
+          {k: stats.get(k) for k in ("buttons", "clicks", "typed")})
+    check("fuzz: and every whisper it set off came from a click", all(x.get("hw") for x in whispers(spencer)[n0:]))
+    spencer.MOCK.HideSpecials(MAIN_FRAME)
+    spencer.lua("Greenfields.UI:HideMain()")
+
+    # --- the review's fixes, on clients of their own ------------------------------------------------------
+    pugs_fixes(res, check)
+
+    # --- the second round's fixes (R1-R6, U1-U4), on clients of their own -------------------------------------
+    pugs_round2(res, check)
+
+    # --- the whole run ---------------------------------------------------------------------------------------
+    for c in sim.clients:
+        rep = collect_client_report(c)
+        check("no Lua errors on " + c.name, not rep["errors"] and not rep["addonErrors"], (rep["errors"] + rep["addonErrors"])[:3])
+        check("nothing blocked or forbidden on " + c.name, not rep["forbidden"], rep["forbidden"][:3])
+        auto = [w for w in rep.get("warnings", []) if "automatic" in json.dumps(w) and ("Pugs" in json.dumps(w))]
+        check("no whisper from Pugs without a click on " + c.name, not auto, auto[:2])
+        w = [x for x in rep.get("warnings", []) if any(m in json.dumps(x) for m in ("Pugs.lua", "PugsUI.lua", "Residents.lua"))]
+        check("no warnings from Pugs or Residents on " + c.name, not w, w[:3])
+        ws = [x for x in whispers(c) if x.get("scenario") == "pugs"]
+        check("every whisper on %s went to a full name, from a click" % c.name, all(" " in (x.get("target") or "") and x.get("hw") for x in ws),
+              [x for x in ws if not (" " in (x.get("target") or "") and x.get("hw"))][:3])
     sc["time"] = round(time.time() - t0, 1)
     return sim
 
@@ -5120,9 +8748,10 @@ def scenario_selftest(res):
     return sim
 
 
-def reload_client(sim, res, c, report=True):
+def reload_client(sim, res, c, report=True, ui_reload=False):
     """Serializes the client's SavedVariables, logs it out (PLAYER_LOGOUT), builds a fresh
-    runtime for the same character, restores the SV and logs back in."""
+    runtime for the same character, restores the SV and logs back in (a relog: PLAYER_ENTERING_WORLD
+    (true, false)). ui_reload=True makes it a /reload: (false, true)."""
     c.fire("PLAYER_LOGOUT")
     sv = {}
     for n in ("GreenfieldsDB", "GreenfieldsCharDB"):
@@ -5143,7 +8772,10 @@ def reload_client(sim, res, c, report=True):
     sim.by_name[nc.name] = nc
     for o in sim.online_clients():
         o.Game.SetMemberOnline(nc.name, True, nc.d["zone"])
-    sim.login(nc)
+    if ui_reload:
+        sim.login(nc, ui_reload=True)
+    else:
+        sim.login(nc)
     sim.advance(30)
     restored = nc.eval_json("{ guilds = (function() local n = 0 for _ in pairs(GreenfieldsDB.guilds or {}) do n = n + 1 end return n end)(),"
                             " lastPage = GreenfieldsDB.ui and GreenfieldsDB.ui.lastPage }")
@@ -5371,8 +9003,8 @@ def main(argv):
         ADDON_DIR = os.path.abspath(args.addon)
     wanted = [s.strip() for s in args.scenario.split(",") if s.strip()]
     if "all" in wanted:
-        wanted = ["selftest", "boot", "pages", "raid", "misc", "secrets", "gate", "whispers", "clash", "forever", "doctor", "rules", "release", "upgrades", "wanted", "sixty", "nearby"]
-    valid = {"selftest", "boot", "pages", "raid", "secrets", "misc", "gate", "whispers", "clash", "forever", "doctor", "rules", "release", "upgrades", "wanted", "sixty", "nearby"}
+        wanted = ["selftest", "boot", "pages", "raid", "misc", "secrets", "gate", "whispers", "clash", "forever", "doctor", "rules", "release", "upgrades", "wanted", "sixty", "nearby", "pugs"]
+    valid = {"selftest", "boot", "pages", "raid", "secrets", "misc", "gate", "whispers", "clash", "forever", "doctor", "rules", "release", "upgrades", "wanted", "sixty", "nearby", "pugs"}
     bad = [s for s in wanted if s not in valid]
     if bad:
         ap.error("unknown scenario(s): %s" % ", ".join(bad))
@@ -5437,13 +9069,16 @@ def main(argv):
             scenario_upgrades(res)
         if "wanted" in wanted:
             log("== wanted (Most Wanted: posters, bounties, collecting)")
-            sims.append(scenario_wanted(res, args.render))
+            sims.extend(scenario_wanted(res, args.render))     # and wanted-putup's clients
         if "sixty" in wanted:
             log("== sixty (level 60: the ceremony, the street's fireworks, the Sixty Club)")
             sims.append(scenario_sixty(res, args.render))
         if "nearby" in wanted:
             log("== nearby (Most Wanted's list of who's about: click to target and mark)")
             sims.append(scenario_nearby(res, args.render))
+        if "pugs" in wanted:
+            log("== pugs (kudos, pleb, stars, the Pug finder)")
+            sims.append(scenario_pugs(res, args.render))
     except Exception:
         tb = traceback.format_exc()
         res.harness_failures.append(tb)

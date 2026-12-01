@@ -265,6 +265,9 @@ local DOCTOR = {
     { "Most Wanted", function(add)
         if GF.Nemesis and GF.Nemesis.DoctorLines then GF.Nemesis:DoctorLines(add) else add("Most Wanted: not loaded") end
     end },
+    { "Pugs", function(add)
+        if GF.Pugs and GF.Pugs.DoctorLines then GF.Pugs:DoctorLines(add) else add("Pugs: not loaded") end
+    end },
     { "Instance", function(add)
         local inst = API.InstanceInfo()
         add("Instance: %s (%s), in raid %s, chat lockdown %s, in combat %s",

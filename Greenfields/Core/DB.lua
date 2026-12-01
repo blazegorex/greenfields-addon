@@ -44,6 +44,9 @@ local DEFAULT_SETTINGS = {
     tooltipWanted = true,       -- Most Wanted: the price on an enemy's head in their tooltip
     sixtyBanners = true,        -- level 60: fireworks across the top when a guildie makes it
     sixtyMusic = true,          -- level 60: the fanfare (off: the game's own ding)
+    pugAsk = true,              -- Pugs: ask how the pugs went after a group
+    tooltipPugs = true,         -- Pugs: stars on a rated pug's tooltip
+    pugMenu = false,            -- Pugs: Kudos/Pleb on the party and raid right-click menu (off till it's tried in game)
     scale = 1,
 }
 

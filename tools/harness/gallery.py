@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import run as R  # noqa: E402
 
-PAGES = ("home", "feed", "raids", "softres", "loot", "attendance", "buffs", "roster", "fame", "tradies", "settings")
+PAGES = ("home", "feed", "raids", "softres", "loot", "attendance", "buffs", "roster", "fame", "wanted", "tradies", "settings")
 
 
 def main(argv):

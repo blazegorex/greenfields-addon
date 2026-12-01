@@ -31,7 +31,8 @@ local GROUPS = {
 
 local main
 -- sidebar rows grow a little to fill the spare height; plain line icons, no frames
-local NAV_H_MIN, NAV_H_MAX = 30, 36
+-- 26 at the least: twelve rows at 30 ran under the me card on the smallest window
+local NAV_H_MIN, NAV_H_MAX = 26, 36
 local NAV_ICON = 20
 local NAV_TOP, NAV_HEAD, NAV_GAP = 12, 16, 6
 local ME_H = 64
@@ -39,6 +40,11 @@ local SIDEBAR_W = 232     -- "Neighbourhood Watch" has to fit beside a count
 local HEADER_H = 76
 local SCENE_W, SCENE_H = 1040, 148   -- what the banner art is painted for, in UI units
 local SCENE_SOLID = 130   -- fully opaque down to here, then it dissolves into the window
+-- The scene's light on the page: soft pools under the banner, in the banner's own colours
+-- (GF.ArtFx.spills, measured by tools/pixel_art.py). Where they start, how far they fall, how wide
+-- each one spreads (in pool widths, so neighbours run together) and how bright.
+local SPILL_TOP, SPILL_H = 84, 420
+local SPILL_SPREAD, SPILL_ALPHA = 2.4, 0.22
 local CORNER = 112        -- gum-leaf corner pieces
 
 function UI:RegisterPage(def)
@@ -252,6 +258,20 @@ local function sceneLayer(parent)
     l.low = l:CreateTexture(nil, "BACKGROUND")
     l.low:SetPoint("TOPLEFT", l.top, "BOTTOMLEFT")
     l.low:SetPoint("BOTTOMRIGHT")
+    -- what the scene lights: its colours thrown down the page, added over the night so they can
+    -- only lighten. The lower half of the glow art each, hanging below this layer's frame; they
+    -- fade in and out with it. No art of their own, so an update can't leave them missing.
+    l.pools = {}
+    l.Pool = function(self, i)
+        local t = self.pools[i]
+        if not t then
+            t = self:CreateTexture(nil, "BACKGROUND", nil, -1)
+            t:SetTexture(T.tex.glow)
+            t:SetBlendMode("ADD")
+            self.pools[i] = t
+        end
+        return t
+    end
     l.fade = l:CreateAnimationGroup()
     local a = l.fade:CreateAnimation("Alpha")
     a:SetFromAlpha(0)
@@ -279,6 +299,36 @@ local function cropScene(l)
     local vm = v0 + (v1 - v0) * (SCENE_SOLID / SCENE_H)
     l.top:SetTexCoord(u0, u1, v0, vm)
     l.low:SetTexCoord(u0, u1, vm, v1)
+    -- the pools sit under the stretch of banner they were measured from, cut off at the window's
+    -- sides: art drawn past the frame would show outside it
+    local n = l.spills and #l.spills or 0
+    for i, t in ipairs(l.pools) do t:SetShown(i <= n) end
+    local span = (u1 - u0) * n
+    for i = 1, n do
+        local t = l:Pool(i)
+        local cx = ((i - 0.5) / n - u0) / (u1 - u0) * w
+        local half = w / span * SPILL_SPREAD
+        local x0, x1 = cx - half, cx + half
+        local a, b = max(x0, 0), math.min(x1, w)
+        if b - a < 1 then
+            t:Hide()
+        else
+            local c = l.spills[i]
+            t:ClearAllPoints()
+            t:SetPoint("TOPLEFT", l, "TOPLEFT", a, -SPILL_TOP)
+            t:SetSize(b - a, SPILL_H)
+            t:SetTexCoord((a - x0) / (x1 - x0), (b - x0) / (x1 - x0), 0.5, 1)
+            t:SetVertexColor(c[1], c[2], c[3], SPILL_ALPHA * (c[4] or 1))
+            t:Show()
+        end
+    end
+    -- the sidebar's share of the same light: the colour that falls where it stands
+    local nav = main and main.nav
+    if nav and nav.spill and l == main.sceneOn then
+        local c = n > 0 and l.spills[U.Clamp(math.floor((u0 + (u1 - u0) * (SIDEBAR_W / 2 / w)) * n) + 1, 1, n)]
+        nav.spill:SetShown(c and true or false)
+        if c then nav.spill:SetVertexColor(c[1], c[2], c[3], SPILL_ALPHA * 0.5 * (c[4] or 1)) end
+    end
 end
 
 --- Crossfades to a page's scene: its own, else its nav parent's, else The Street's.
@@ -294,6 +344,8 @@ function UI:SetScene(def)
     new.top:SetTexture(path)
     new.low:SetTexture(path)
     self:Gradient2(new.low, "VERTICAL", 1, 1, 1, 0, 1)
+    local spills = GF.ArtFx and GF.ArtFx.spills
+    new.spills = spills and spills[path:match("hero_([%w_]+)$") or ""] or nil
     cropScene(new)
     new:SetFrameLevel(main:GetFrameLevel() + 2)
     old:SetFrameLevel(main:GetFrameLevel() + 1)
@@ -494,6 +546,15 @@ function UI:BuildMain()
     nav.light:SetPoint("TOPRIGHT")
     nav.light:SetHeight(90)
     UI:Gradient(nav.light, "VERTICAL", 0.55, 0.62, 0.78, 0, 0.09)
+    -- and a little of the scene's own light, so the sidebar sits in the same night as the page
+    nav.spill = nav:CreateTexture(nil, "BACKGROUND", nil, 3)
+    nav.spill:SetTexture(T.tex.glow)
+    nav.spill:SetTexCoord(0.2, 0.8, 0.5, 1)
+    nav.spill:SetPoint("TOPLEFT")
+    nav.spill:SetPoint("TOPRIGHT")
+    nav.spill:SetHeight(SPILL_H - 100)
+    nav.spill:SetBlendMode("ADD")
+    nav.spill:Hide()
     -- a hard top and right edge, with its shadow falling onto the page
     local navTop = UI:Hairline(nav, "bronze", 0.6, "none")
     navTop:SetPoint("TOPLEFT")

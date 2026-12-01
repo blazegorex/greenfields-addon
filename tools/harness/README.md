@@ -39,6 +39,10 @@ any Lua error was recorded (addon-captured or harness-caught) or the harness its
   (Kev, Trish, Mick, Wayne, Gaz, Deb, then ClientN). Each has money, professions
   (`GetProfessions` slots), a known-spell set (class buffs + recipes), bags and PvP stats.
 * Raid fillers: Davo, Kylie, Macca, Sheila, Gazza, Tazza (guildies) and a pug `Randy-Yojamba`.
+* Names: guildies are "Name Greenfield", the way `GetGuildRosterInfo` spells them, so
+  `UnitFullName`/`UnitName` answer `"Davo", "Greenfield"` (a roster row added with its own surname
+  keeps it). `Randy-Yojamba` has no surname and still answers with his realm, so the Pugs feature never
+  counts him. Pugs with surnames come from `Sim.add_pug` (below).
 * Clock: Wed 9 Dec 2026 19:00 AWST, `GetTime()` starts at 1000, 0.05 s ticks; PRNG seeded per
   client from its name. Runs are bit-for-bit deterministic for a given addon source
   (`--addon DIR` points the harness at a snapshot).
@@ -55,7 +59,9 @@ any Lua error was recorded (addon-captured or harness-caught) or the harness its
   sender (self echo), OFFICER -> officers, RAID/PARTY/INSTANCE_CHAT -> group clients incl.
   the sender, WHISPER -> the target, found by the first word of the full "Name Surname". A bare first
   name, an unknown name or someone offline gets the `No player named` system line back, the way the real
-  client does it. Someone online without the addon just never hears it.
+  client does it. Someone online without the addon just never hears it. A pug (`Sim.add_pug`) is
+  only found on their exact full name, and "Name Surname" with the wrong surname (a guildie's is
+  Greenfield) bounces too (`Sim.reach`, `Sim.wrong_surname`).
 * `C_ChatInfo.SendChatMessage` is captured (`chatLog`) and echoed as `CHAT_MSG_GUILD`,
   `CHAT_MSG_RAID(_LEADER)`, `CHAT_MSG_PARTY(_LEADER)`, `CHAT_MSG_WHISPER` +
   `CHAT_MSG_WHISPER_INFORM`, ... SAY/YELL/CHANNEL without a hardware event are blocked
@@ -63,11 +69,35 @@ any Lua error was recorded (addon-captured or harness-caught) or the harness its
   The global `SendChatMessage` is absent, as on Forever.
 * `RandomRoll`, `C_PartyInfo.InviteUnit/ConvertToRaid`, `SetRaidSubgroup/SwapRaidSubgroup`,
   `DoReadyCheck`, `LootSlot` etc. go through `MOCK.requests`; `run.py` plays the server and
-  pushes the result (system lines, new group layout) to the clients.
+  pushes the result (system lines, new group layout) to the clients. An invite to a pug lands
+  only on their exact full name (`sim.invites` entry gets `pug: True`); a wrong surname or an
+  offline pug gets `bounced: True` and the inviter sees `Cannot find player '...'`.
 * Combat/encounter state follows the events: `InCombatLockdown()` turns on after
   `PLAYER_REGEN_DISABLED` handlers ran and off before `PLAYER_REGEN_ENABLED`; an
   `ENCOUNTER_START` inside an instance starts a chat lockdown until `ENCOUNTER_END`.
-  Auras are secret while in combat (Forever hides them).
+  Auras are secret while in combat (Forever hides them). `ADDON_RESTRICTION_STATE_CHANGED(type,
+  state)` follows the Combat, Encounter and Chat restrictions: `Activating` just before one starts,
+  `Inactive` just after it ends (`Game.SetChatLockdown` too).
+
+## Pugs (people outside the guild) and the helpers for them
+
+| Helper | What it does |
+|---|---|
+| `sim.add_pug(first, surname, cls, race, level, guild=None, guid=None, online=True)` | A pug, in `sim.world` and `sim.pugs` under the full name and in every client's `MOCK.world` (`W.byFull`, never `W.byName`, so "Davo Larrikin" can share guildie Davo's first name). GUID from `guid_for(full name)`, distinct from everyone's. `guild` is what `GetGuildInfo` says for them. `online=False`: whispers and invites bounce. |
+| `sim.set_group(kind, names, leader, ...)` | Takes full names for pugs ("Randy McGee") next to first names for guildies; `UnitFullName`/`UnitName` on their token give `"Randy", "McGee"`. `Game.SetGroup` does the same with a full-name `name` (or `name` + `surname`), and can carry `class`/`race`/`guid`/`guildName` for anyone the world doesn't know. |
+| `sim.set_member(name, far=True)` | Out of range: `GetGuildInfo` nil and `UnitIsInMyGuild` false, even for a guildie (`Game.SetMemberState`; a stranger's `Game.SetUnit` record takes `far = true`). Both read the resolved record: its `guildName`, or the roster row matching its full name. |
+| `sim.pug_whisper(c, full, text, sender=None, guid=True)` | The pug whispers client `c`: `CHAT_MSG_WHISPER` with the sender string untouched (default the full name; try "Randy" or "Randy-Arugal") and their GUID as arg 12 (`guid=None`: none). Built on `Game.DeliverChat(event, text, sender, { rawSender = true, guid = ..., noGuid = ... })`. |
+| `c.Game.BlockChat(chatType, on)` | The client refuses `SendChatMessage` on that chat type: logged with `blocked = "blocked"`, nothing goes out, `ADDON_ACTION_BLOCKED("Greenfields", "SendChatMessage()")` on the next tick. `on = false` lets it through again. The quiet failure instead: `c.Game.BlockChat("WHISPER", c.rt.execute("return { silent = true, perClick = 1 }"))` lets the first `perClick` sends of each click through as normal (default 0: none) and drops the rest with no event at all, no `ADDON_ACTION_BLOCKED` and no `CHAT_MSG_WHISPER_INFORM`, logged with `blocked = "silent"`. A click is one outermost hardware event (`UserClick`, `UserKey`, `HardwareCall`, `lua_hw`), counted in `MOCK.hwSeq`. This is what nobody's proven either way on Forever: whether one click carries more than one whisper. |
+| `c.unit_menu(token, which=None, secret=False)` / `c.click_menu(text)` | A right-click on a unit frame (`Game.OpenUnitMenu`): every `Menu.ModifyMenu` callback for `MENU_UNIT_<which>` runs (partyN PARTY, raidN RAID_PLAYER, `which` for others), with `contextData = { which, unit, name, surname }` (`secret=True`: name and surname secret). Returns the entries the addon made (`kind` divider/title/button, `text`, `enabled`, `where`, submenu `entries`); `click_menu` clicks a button as a hardware event (`Game.ClickMenu`) and says `(False, "disabled")` for a greyed one. `ModifyMenu` hands back a handle with `:Unregister()`; registrations are in `MOCK.menuMods`. |
+| `c.Game.AddPlayer(rec)`, `c.Game.SetUnit(token, "Randy McGee")`, `c.Game.SetTarget("Randy McGee")` | Someone new in one client's world; a known person (by full or first name) on a token or as the target. |
+
+Also there for the Pugs code: `C_PartyInfo.IsGUIDInGroup(guid[, category])` (a secret GUID raises,
+as the docs' AllowedWhenUntainted says), `Constants.CharacterNameSeparatorConsts`
+(`CHARACTERNAME_SURNAME_SEPARATOR = " "`), the one-line `NameUtil` functions
+(`GetUnmodifiedUnitFullName`, `FormatUnitNameForDisplay`, `GetFullNameWithoutRealm`,
+`SplitPlayerNameIntoParts`, `IsPlayerMe`), `ERR_CHAT_PLAYER_NOT_FOUND_S` and `ERR_BAD_PLAYER_NAME_S`.
+Whispers to a pug echo `CHAT_MSG_WHISPER_INFORM` with their GUID; the raid roster
+(`GetRaidRosterInfo`) still gives first names only, since nobody knows what Forever's does.
 
 ## Scenarios
 
@@ -87,6 +117,8 @@ any Lua error was recorded (addon-captured or harness-caught) or the harness its
 
 | `release` | `tools/release.py` with its git and network calls swapped out, so it can't touch either: the version guard from `main()` and preflight, the stable zip, the WowUp flavour, upload order, resuming a half-finished release, a push origin refuses, the commit message, and what `docs/RELEASING.md` says. It also holds CHANGELOG's Unreleased notes to what What's new can show, and stops any real process that gets past the fakes. A failed check fails the run. |
 | `upgrades` | On its own clients: `/gf install` (also with the gate shut, and that its links match `tools/release_config.json`), the books (`Core/Books.lua`: dings, the floor, the gate, other guilds, junk saved data, caps), Your Mob (the order, secret levels and zones, the right-click menu and invite) and no repeat jokes (`U.Pick`, seeded and not, across a reload; the Watch's variants). A failed check fails the run. |
+| `pugs` | Pugs (`Modules/Pugs.lua`, `Modules/PugsUI.lua`, the Residents page's tab): who counts as a pug, the ask after ten minutes together, Kudos and Pleb in the shared book (`pg`), the stars and tiers (SuperPleb to Great) everyone works out the same, officers' markers, the Pug finder (whispers only from a click, to full names, a few at a time), replies, invites, the tooltip, the right-click menu and the rating card, with renders. Then `pugs-fixes`, three fresh clients for the review's fixes: yes beats a bare no and the soft and hard no's shared guild-wide, Allow whispers, whispers blocked or swallowed (`BlockChat`, loud and silent) taken back everywhere, the send-time re-check, the Book's names and GUIDs after an Invalidate, the INFORM's GUID, invites still out, a raid that's on now, the 2-minute login settle, markers and votes the Book trusts, coming back to the same group after a crash, and the card, menu and panel fixes. A failed check fails the run. |
+| `wanted` | Most Wanted (`Modules/Nemesis*.lua`): an enemy player does guildies over, the poster goes up everywhere, bounties climb, a killing blow collects, a hand in it and revenge count, packs, asking first, snooze, battlegrounds, the page. Then `wanted-putup`, four fresh clients for Put someone up (`N:PutUp`, the form, `/gf wanted add`), with Kev running the released v1.4.1 (from `git archive v1.4.1`, read only; skipped with a note if git or the tag isn't there): the points rule, the doc check (and v1.4.1's), CleanName, every refusal (and daily lifting after a day of clock), two guildies on one face, a put-up next to a real death and who gets revenge, collecting, taking down, tearing down, who can't, the face filled in from a look, TargetInfo, the nearby list, the form, the case file, the tooltip, the poster menu, the slash, with renders (`putup-*.png`). A failed check fails the run. |
 
 ## Report (`--json`)
 

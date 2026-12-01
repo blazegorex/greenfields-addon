@@ -252,8 +252,10 @@ def panel(px, margin_ui, radius, shadow_ui, fill_top, fill_mid, fill_bottom, fil
 
 
 def make_panels():
-    # default card: fine lit bronze edge, a soft drop, faint warm light along the top
-    panel(128, 20, 3.0, 6, "#1e2636", "#121823", "#0e131c", 0.93, DARKBRONZE, 1.0, top_glow=0.055, name="panel_card")
+    # default card: fine lit bronze edge, a soft drop, faint warm light along the top. Solid: a menu or
+    # a dialog over a busy page showed the page's words through itself. Cards on a page are made
+    # see-through in game instead (UI:Glass).
+    panel(128, 20, 3.0, 6, "#1e2636", "#121823", "#0e131c", 1.0, DARKBRONZE, 1.0, top_glow=0.055, name="panel_card")
 
     # carved well: no rim of its own, dark, inner shadow on top, faint catch-light along the bottom
     N = 64 * SS
@@ -315,7 +317,7 @@ def make_panel_gold():
     fill = np.broadcast_to(fill[:, None, :], (N, N, 3))
     L = Layer(N, N)
     L.over((2, 3, 6), blur(outer, s * 0.55 * U) * 0.65 * (1 - outer))
-    L.over(fill, outer * 0.95)
+    L.over(fill, outer * 1.0)   # solid, as panel_card is
     L.over((4, 3, 2), drop_shadow(solid, 0.4 * U, 0.6 * U, 0.8 * U, 0.6) * (1 - solid) * outer)
     L.over(col, solid)
     save_tga(L.image(px, px), "panel_gold")

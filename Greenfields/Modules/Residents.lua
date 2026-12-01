@@ -10,7 +10,11 @@
      (titles, attendance, professions) is optional and fetched behind guards, lazily, only
      for the rows on screen.
 
-     Per-account view preferences live in GF.db.settings.residents = { filter, sort, groupAlts }. ]]
+     Per-account view preferences live in GF.db.settings.residents = { filter, sort, groupAlts }.
+
+     Two tabs: Residents (all of the above) and Pugs, the players we've grouped with, which
+     Modules/PugsUI.lua draws into page.views.pugs the first time it's picked. A fresh open always
+     lands on Residents; OpenMain("roster", "pugs") goes straight to Pugs. ]]
 
 local _, GF = ...
 local API, U, UI, T = GF.API, GF.Util, GF.UI, GF.Theme
@@ -63,6 +67,11 @@ local SORTS = {
 local FILTER_BY, SORT_BY = {}, {}
 for _, f in ipairs(FILTERS) do FILTER_BY[f.value] = f end
 for _, s in ipairs(SORTS) do SORT_BY[s.value] = s end
+local TABS = {
+    { key = "residents", text = "Residents", icon = "roster" },
+    { key = "pugs", text = "Pugs", icon = "star", count = "" },
+}
+local TAB_KEYS = { residents = true, pugs = true }
 
 -------------------------------------------------------------------------------
 -- Small guarded helpers
@@ -651,14 +660,24 @@ local function fitLegend(tile)
         return
     end
     local room = (tile.legend:GetWidth() or 0)
-    local text = ""
+    local function wide(str)
+        tile.legend:SetText(str)
+        return (tile.legend.GetUnboundedStringWidth and tile.legend:GetUnboundedStringWidth()) or tile.legend:GetStringWidth() or 0
+    end
+    local fits = {}
     for i = 1, #data do
         local bit = U.Color(API.ClassName(data[i].class) .. " " .. data[i].n, U.ClassColorHex(data[i].class))
-        local try = i == 1 and bit or (text .. "   " .. bit)
-        tile.legend:SetText(try)
-        local tw = (tile.legend.GetUnboundedStringWidth and tile.legend:GetUnboundedStringWidth()) or tile.legend:GetStringWidth() or 0
-        if i > 1 and room > 0 and tw > room then break end
-        text = try
+        local try = i == 1 and bit or (fits[i - 1] .. "   " .. bit)
+        if i > 1 and room > 0 and wide(try) > room then break end
+        fits[i] = try
+    end
+    -- some left off: say how many, so the line doesn't read as the whole street
+    local k = #fits
+    local text = fits[k] or ""
+    while k < #data and k >= 1 do
+        text = fits[k] .. "   " .. T:Wrap("faint", "+" .. (#data - k))
+        if k == 1 or room <= 0 or wide(text) <= room then break end
+        k = k - 1
     end
     tile.legend:SetText(text)
 end
@@ -979,11 +998,103 @@ local function filterItems()
     return items
 end
 
+--- Waiting asks about pugs: the Pugs tab's count and the sidebar badge.
+local function pugCount()
+    local n = call(GF.PugsUI, "Waiting")
+    return (type(n) == "number" and n > 0) and n or nil
+end
+
+--- The Pugs view, built the first time its tab's picked (nil if Modules/PugsUI.lua isn't there).
+local function pugView(page)
+    if page.views.pugs then return page.views.pugs end
+    local v = call(GF.PugsUI, "BuildView", page.body)
+    if not v then
+        if not page.views.pugsDown then
+            local f = CreateFrame("Frame", nil, page.body)
+            f:SetAllPoints(page.body)
+            UI:Empty(f, "The Pugs tab didn't load. /gf errors says why.", "warning")
+            page.views.pugsDown = f
+        end
+        return nil
+    end
+    v.onSubtitle = function(s) if page.tab == "pugs" then page.header:SetSubtitle(s or "") end end
+    page.views.pugs = v
+    return v
+end
+
+--- The header keeps its subtitle clear of the street's actions; with those hidden on Pugs it
+-- gets the whole width back, and gets put back when they return.
+local function fitHeader(page)
+    local h = page.header
+    if page.tab == "pugs" then
+        local w = (h:GetWidth() or 0) - 16
+        if w > 60 then h.sub:SetWidth(w) end
+    else
+        local fit = h:GetScript("OnSizeChanged")
+        if fit then GF:Safe("residents:header", fit, h, h:GetWidth(), h:GetHeight()) end
+    end
+end
+
+--- Shows a tab. refresh: the data may have changed (the page was opened or refreshed).
+local function selectTab(page, key, refresh)
+    if not TAB_KEYS[key] then key = "residents" end
+    local switched = page.tab ~= key
+    page.tab = key
+    page.tabs:Select(key, true)
+    local pugs = key == "pugs"
+    page.views.residents:SetShown(not pugs)
+    -- Pugs carries its own controls: the street's refresh, filter and search sit out
+    page.refresh:SetShown(not pugs)
+    page.filterDD:SetShown(not pugs)
+    page.searchBox:SetShown(not pugs)
+    fitHeader(page)
+    if pugs then
+        -- only a real change of tab shuts an open menu: a roster or peer refresh lands here too
+        if switched then UI:CloseMenu() end
+        page.stale = page.stale or refresh
+        local v = pugView(page)
+        if page.views.pugsDown then page.views.pugsDown:SetShown(v == nil) end
+        if v then
+            v:Show()
+            call(v, "OnShow")
+            call(v, "Render", switched)
+            page.header:SetSubtitle(call(v, "Subtitle") or "")
+        else
+            page.header:SetSubtitle("")
+        end
+    else
+        local v = page.views.pugs
+        if v and v:IsShown() then
+            v:Hide()
+            call(v, "OnHide")
+        end
+        if page.views.pugsDown then page.views.pugsDown:Hide() end
+        render(page, switched, refresh or page.stale)
+        page.stale = false
+    end
+    page.tabs:SetCount("pugs", pugCount())
+end
+
 local function build(page)
     rosterPage = page
     page.search = ""
     local header = UI:PageHeader(page, "Residents", "")
     page.header = header
+    page.tab = "residents"
+    page.views = {}
+    -- the street and its pugs; TOPRIGHT, never RIGHT (that squashes the body), 14 under the header
+    page.tabs = UI:Tabs(page, TABS, function(key) selectTab(page, key) end)
+    page.tabs:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -14)
+    page.tabs:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, -14)
+    page.body = CreateFrame("Frame", nil, page)
+    page.body:SetPoint("TOPLEFT", page.tabs, "BOTTOMLEFT", 0, -12)
+    page.body:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", 0, 0)
+    local street = CreateFrame("Frame", nil, page.body)
+    street:SetAllPoints(page.body)
+    page.views.residents = street
+    -- shut, or left for another page: the next open starts on Residents again
+    page:HookScript("OnHide", function() page.away = true end)
+    header:HookScript("OnSizeChanged", function() if page.tab == "pugs" then fitHeader(page) end end)
 
     -- header actions, added right to left
     local refresh = UI:IconButton(header, "sync", 26, "Ask the server for a fresh roster", function() requestRefresh(page) end)
@@ -1030,9 +1141,9 @@ local function build(page)
     solid:SetColorTexture(0.03, 0.035, 0.05, 1)
 
     -- the summary plate: three counts plus the class mix, which takes the rest of the width
-    local strip = UI:Card(page)
-    strip:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -14)
-    strip:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, -14)
+    local strip = UI:Card(street)
+    strip:SetPoint("TOPLEFT", street, "TOPLEFT", 0, 0)
+    strip:SetPoint("TOPRIGHT", street, "TOPRIGHT", 0, 0)
     strip:SetHeight(64)
     local tiles = {
         total = statTile(strip, "Residents"),
@@ -1075,9 +1186,9 @@ local function build(page)
     page.mix:SetPoint("BOTTOMRIGHT", strip, "BOTTOMRIGHT", 0, 0)
 
     -- the list itself: a card whose top edge is a darker column band, like the game's roster frames
-    local panel = UI:Card(page)
+    local panel = UI:Card(street)
     panel:SetPoint("TOPLEFT", strip, "BOTTOMLEFT", 0, -16)
-    panel:SetPoint("BOTTOMRIGHT", page, "BOTTOMRIGHT", 0, 0)
+    panel:SetPoint("BOTTOMRIGHT", street, "BOTTOMRIGHT", 0, 0)
     panel.band = panel:CreateTexture(nil, "BACKGROUND", nil, 3)
     panel.band:SetPoint("TOPLEFT", 1, -1)
     panel.band:SetPoint("TOPRIGHT", -1, -1)
@@ -1100,18 +1211,23 @@ local function build(page)
     page.list:SetPoint("BOTTOMRIGHT", -8, 8)
     page.empty = UI:Empty(panel, "", "roster", { width = 500 })
     page.empty:Hide()
+    page.tabs:Select(page.tab, true)
 end
 
-local function onShow(page)
-    -- shown, or data changed (RefreshPage): re-read the roster
-    render(page, false, true)
+--- onShow(page, arg): arg "pugs" or "residents" picks a tab. With none, a fresh open starts on
+-- Residents and a refresh (RefreshPage: data changed) stays on the tab that's up.
+local function onShow(page, arg)
+    local key = page.tab
+    if TAB_KEYS[arg] then key = arg elseif page.away then key = "residents" end
+    page.away = false
+    selectTab(page, key, true)
 end
 
 UI:RegisterPage({
     key = "roster", title = "Residents",
     subtitle = "Everyone on the street. Mains, alts, and who's actually home.",
     icon = "roster", group = "community", order = 10,
-    build = build, onShow = onShow,
+    build = build, onShow = onShow, badge = pugCount,
     onHide = function(page)
         UI:CloseMenu()
         if page then setSpinning(page, false) end
@@ -1139,4 +1255,9 @@ end)
 GF:On("GF_PEER_SEEN", queueRefresh)
 GF:On("GF_STORE_CHANGED", function(name)
     if WATCH[name] then queueRefresh() end
+end)
+-- pugs waiting on you: the tab's count and the sidebar badge (the view redraws itself)
+GF:On("GF_PUGS_CHANGED", function()
+    if rosterPage and rosterPage.tabs then rosterPage.tabs:SetCount("pugs", pugCount()) end
+    UI:RefreshNav()
 end)

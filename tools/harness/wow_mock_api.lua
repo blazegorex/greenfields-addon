@@ -345,6 +345,7 @@ G.Enum = {
         MailInfo = 17, SpiritHealer = 18, AreaSpiritHealer = 19, Binder = 20, Auctioneer = 21, StableMaster = 22,
         BattleMaster = 23, Transmogrifier = 24, LFGDungeon = 25, VoidStorageBanker = 26, BlackMarketAuctioneer = 27 },
     AddOnRestrictionType = { Chat = 0, Combat = 1, Encounter = 2, Map = 3, PvPMatch = 4, ChallengeMode = 5 },
+    AddOnRestrictionState = { Inactive = 0, Activating = 1, Active = 2 },
     GameRule = { PvPRuleset = 0, RPRuleset = 1, HardcoreRuleset = 2 },
     UnitAuraSortRule = { Default = 0, BigDefensive = 1, Expiration = 2 },
     ChatChannelType = { None = 0, Custom = 1, PrivateParty = 2, PublicParty = 3, Communities = 4 },
@@ -366,6 +367,10 @@ G.DAMAGE_TEXT_FONT = "Fonts\\FRIZQT__.TTF"
 G.NAMEPLATE_FONT = "Fonts\\FRIZQT__.TTF"
 G.UNKNOWNOBJECT = "Unknown"
 G.UNKNOWN = "Unknown"
+-- Forever names are "First Surname": Blizzard joins them with this (Camelot/NameUtil.lua)
+G.Constants = {
+    CharacterNameSeparatorConsts = { CHARACTERNAME_SURNAME_SEPARATOR = " ", CHARACTERNAME_REALMNAME_SEPARATOR = "-" },
+}
 
 local CLASS_DATA = {
     { "WARRIOR", "Warrior", 1, 0.78, 0.61, 0.43, "ffc69b6d", { 0, 0.25, 0, 0.25 } },
@@ -427,6 +432,7 @@ local GS = {
     YOU_LOOT_MONEY = "You loot %s", LOOT_MONEY_SPLIT = "Your share of the loot is %s.",
     RANDOM_ROLL_RESULT = "%s rolls %d (%d-%d)",
     ERR_CHAT_PLAYER_NOT_FOUND_S = "No player named '%s' is currently playing.",
+    ERR_BAD_PLAYER_NAME_S = "Cannot find player '%s'.",
     DUEL_WINNER_KNOCKOUT = "%1$s has defeated %2$s in a duel", DUEL_WINNER_RETREAT = "%2$s has fled from %1$s in a duel",
     DRUNK_MESSAGE_SELF1 = "You feel sober again.", DRUNK_MESSAGE_SELF2 = "You feel tipsy.  Whee!",
     DRUNK_MESSAGE_SELF3 = "You feel drunk.  Woah!", DRUNK_MESSAGE_SELF4 = "You feel completely smashed.",

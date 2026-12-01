@@ -78,6 +78,7 @@ Most stats also have milestone badges, and the **Sixty Club** tab lists everyone
 When an Alliance player kills one of us, Greenfields puts their face on the poles: a wanted poster with a mugshot that matches their race, class and sex, and a price on their head.
 - **Points:** 1 a body, +1 for every different guildie they've done, +1 for every dog act (a kill on someone 10 or more levels under them).
 - **Packs:** jumped by a few of them? Everyone who was on you gets a poster and a point for the body: anyone who had you targeted, was your target, or shows up hitting you in the death recap. Someone just walking past doesn't.
+- **Put someone up by hand:** got mates on Alliance who've got it coming? **Put someone up** on the Most Wanted page (or `/gf wanted add Name`) opens a little form: **Use my target** fills in their name and face, or type the name (the one over their head) and pick their race, class and sex if you know them, plus what they're wanted for if you like. It's 1 point on their head, the guild's told, and whoever drops them collects it along with anything else they're wanted for. It isn't a body: it doesn't make them your nemesis or count as revenge. Ten of yours up at once (alts count as you), twenty a day, one per person a day; right-click the poster for **Take my poster down**. Picked wrong? Take it down within 15 minutes and put it straight back up. Guildies can't be put up.
 - **It asks first:** when you're done over, the poster drops as a question. **Put them up**, or **Fair fight** if you started it. In a pack, click a face to leave them off. Ignore it and it waits at the top of the Most Wanted page. Untick "Ask before putting them up" in Settings to have them go straight up.
 - **Snooze:** the Snooze button on the Most Wanted page (or on the question) gives you a break: your deaths ask nothing and wanted faces don't pop a sign. A kill on someone wanted still collects.
 - **Battlegrounds and arenas:** Most Wanted sits them out. No posters, no collecting, no sightings.
@@ -102,6 +103,16 @@ Hitting 60 gets a ceremony. The screen goes dark, fireworks go up over the estua
 ### Residents
 - The guild roster: mains and alts, who's online, rank, titles, attendance, professions, and who runs the addon.
 - Click anyone to open their **resident file**: titles, badges, stats, roll call, trades, loot and the buffs they bring.
+
+### Pugs (ratings and the Pug finder)
+The **Pugs** tab on Residents is the guild's ratings for the pugs we group with.
+- **Rating them:** after ten minutes or more in a group with a pug, a **Rate your pugs** card comes up when the group's done. Give each one **Kudos** or **Pleb**, and if you like their role and up to three tags (Knows the fights, Pumps, Brings consumes, Ninja looter, Overpulls, AFK mid-pull and so on). **Kudos all** gives kudos to everyone on the card you haven't picked, and **Done** saves your picks and skips the rest. **Later**, or just ignoring it, leaves it waiting on the tab; **Not today** stops the cards till tomorrow.
+- **Stars:** everyone's votes add up to half stars and a tier: SuperPleb (1.5 stars or less), Pleb (2 to 2.5), OK (3), Good (3.5 to 4) and Great (4.5 and up). SuperPleb is kept for the ones to avoid: it takes plebs from at least two of us and next to no kudos. One vote per guildie (your alts count as you), and your name shows on your vote. Guildies can't be rated.
+- **The tab:** search by name or guild, filter by stars, role, class or 60s only, and sort. Click a pug for Kudos, Pleb, tags, whisper, invite and who voted. A rated pug's stars also show on their tooltip out in the world.
+- **Pug finder** (officers, or whoever's leading or assisting the group): pick a bar (3, 3.5 or 4.5 stars and up), check the message, and **Send** whispers the ticked ones, five a click. Each row then shows **Delivered**, **Offline**, **Unconfirmed** (it may not have sent; tick them for another go) or their reply. Replies like "yep inv" mark them as a yes, and **Invite who said yes** sends the invites; in a full party, **Make it a raid** converts it. The stars never go in the whisper, and anyone tagged Ninja looter starts unticked.
+- **Nobody gets pestered:** a "no" keeps them off the Pug finder for a week and a "stop" for six months, for the whole guild. So does an officer's **Don't whisper**, and **Allow whispers** undoes either. Anyone whispered lately is left off for six hours, so two officers won't double up.
+- **Officers** can clear a pug's ratings, or one guildie's votes, from the same click menu.
+- **Settings:** "Ask me to rate pugs after a group", "Stars on pugs' tooltips", and "Kudos and Pleb on the right-click menu" (off until it's been tried in game).
 
 ### Tradies (professions)
 - Search "who can make X?" across the whole guild and whisper them in one click.
@@ -158,8 +169,11 @@ In game, a yellow **UPDATE** pill and a toast appear when a guildie is running a
 | `/gf sync` | force a data sync with guildies |
 | `/gf stats` | print your own stats |
 | `/gf wanted` | open Most Wanted (`/gf wanted test` shows the poster you'd get, `/gf wanted pack` the one for a gank, `/gf wanted collect` the stamp, `/gf wanted nearby` the list of who's about) |
+| `/gf wanted add [name]` | put someone up on the poles by hand: opens the form with the name filled in, or your target if it's an enemy player |
 | `/gf wanted snooze [minutes]` | a break from Most Wanted, 60 minutes if you don't say; `/gf wanted wake` ends it |
 | `/gf sixty` | play your level 60 ceremony again (`/gf sixty test` shows anyone a preview, `/gf sixty street` a guildie's banner) |
+| `/gf pugs` | open the Pugs tab (`/gf pugs test` shows the rating card, `/gf pugs quiet` stops the cards till tomorrow) |
+| `/gf pugs find` | open the Pug finder: whisper the top-rated pugs for raid night |
 | `/gf doctor` | check what this game client supports (run this on launch day) |
 | `/gf update` | is there a newer Greenfields, and how to get it |
 | `/gf install` | the download links and a post to paste in Discord, for getting a mate set up |
