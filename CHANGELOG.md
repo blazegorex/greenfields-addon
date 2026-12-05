@@ -4,6 +4,10 @@ Add notes under **Unreleased** as you go; `tools/release.py` moves them under th
 
 ## Unreleased
 
+## 1.5.1 - 2026-12-05
+
+- Pugs: sharing a first name with someone else on the guild roster (usually one of your own alts) no longer stops you giving kudos or plebs. Your votes were never at risk of mixing with theirs.
+
 ## 1.5.0 - 2026-12-01
 
 - New: Pugs, the guild's ratings for the pugs we group with. After ten minutes or more in a group with a pug, a card asks how they went: Kudos or Pleb, plus their role and up to three tags (Knows the fights, Brings consumes, Ninja looter, AFK mid-pull and the rest). Everyone's votes add up to a star rating: SuperPleb, Pleb, OK, Good or Great. SuperPleb is kept for the ones to avoid: it takes plebs from at least two of us and next to no kudos. Ignore the card and it waits for you.

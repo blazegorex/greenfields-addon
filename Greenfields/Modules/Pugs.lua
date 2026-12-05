@@ -1033,7 +1033,7 @@ local function metEnough(id)
     return sm ~= nil and (sm.secs or 0) >= T.MIN_SECS and P:InMyGroup(id)
 end
 
---- CanRate(nameOrId[, v]) -> ok, reason ("noname", "self", "guildie", "clash", "notmet", "plebcap", "invalid")
+--- CanRate(nameOrId[, v]) -> ok, reason ("noname", "self", "guildie", "notmet", "plebcap", "invalid")
 function P:CanRate(x, v)
     local who = resolve(x)
     if not who or not who.full then return false, "noname" end
@@ -1041,8 +1041,10 @@ function P:CanRate(x, v)
     if (mine and idOf(mine) == who.id) or (who.guid and who.guid == myGUID()) then return false, "self" end
     if isGuildie(who.full, who.guid) then return false, "guildie" end
     if not metEnough(who.id) then return false, "notmet" end
-    local R, me = GF.Roster, API.MyKey()
-    if me and R and R.Clash and R:Clash(me) then return false, "clash" end
+    -- A namesake on the roster (two guildies with one first name, often someone's own alts) doesn't
+    -- stop a vote: each character's votes go in buckets under its full name, so neither can touch the
+    -- other's. The Book counts the two as one voter, which can only undercount.
+    local me = API.MyKey()
     if v ~= nil and v ~= 1 and v ~= -1 then return false, "invalid" end
     if v == -1 and plebsToday() >= T.PLEB_DAY then
         local e = myVoteOn(who.id)

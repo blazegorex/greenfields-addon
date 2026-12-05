@@ -6160,19 +6160,29 @@ def scenario_pugs(res, render_dir):
     check("new face: never met them, the newest vote's GUID wins", counts(bazza, "tracey_dunn") == [1, 0, 1] and e2.get("newFace") is True,
           (counts(bazza, "tracey_dunn"), e2.get("newFace")))
 
-    # two of you answer to Spencer: ratings are off till it's fixed
+    # two of you answer to Spencer (Flazon hit this on the real server, 5 Dec): rating still works, and
+    # the vote lands in Spencer Greenfield's own bucket, where the namesake can't reach it
     for c in sim.clients:
         c.Game.AddMember("Spencer", "Smith", 3, True)
         c.fire("GUILD_ROSTER_UPDATE", False)
     sim.advance(3)
+    check("clash: the roster sees two Spencers", spencer.eval_json("Greenfields.Roster:Clash('Spencer') ~= nil") is True)
     r = spencer.eval_json("{Greenfields.Pugs:CanRate('Randy McGee')}")
-    check("clash: two Spencers on the roster, no rating", r == [False, "clash"], r)
-    check("clash: says so", "Two of you answer to Spencer. Ratings are off until that's fixed." == spencer.eval_json("Greenfields.Pugs:Why('clash')"))
+    check("clash: a namesake on the roster doesn't stop a vote", r == [True], r)
+    r = spencer.eval_json("{Greenfields.Pugs:Rate('Randy McGee', -1, nil, 'test')}")
+    sim.advance(5)
+    mine = spencer.eval_json("(function() local n = 0 for id, d in pairs(Greenfields.Store:All('pugs')) do "
+                             "if id:find('^Spencer:spencer_greenfield:') and d.v and d.v.randy_mcgee and d.v.randy_mcgee.v == -1 then n = n + 1 end end return n end)()")
+    seen = bazza.eval_json("(function() local e = Greenfields.Pugs:Get('randy_mcgee') if not e then return false end for _, f in ipairs(e.plebBy or {}) do if f == 'Spencer' then return true end end return false end)()")
+    check("clash: the vote goes out, under the full name", r == [True] and mine == 1, (r, mine))
+    check("clash: the guild sees it", seen is True, (seen, counts(bazza, "randy_mcgee")))
+    spencer.eval_json("{Greenfields.Pugs:Rate('Randy McGee', 1, nil, 'test')}")
+    sim.advance(5)
     for c in sim.clients:
         c.Game.RemoveMember("Spencer", "Smith")
         c.fire("GUILD_ROSTER_UPDATE", False)
     sim.advance(3)
-    check("clash: fixed, rating's back", spencer.eval_json("{Greenfields.Pugs:CanRate('Randy McGee')}") == [True])
+    check("clash: gone again, rating still fine", spencer.eval_json("{Greenfields.Pugs:CanRate('Randy McGee')}") == [True])
 
     # moved in: Bevan Doyle joins the guild
     r = rate(spencer, "Bevan Doyle", 1, "tank")
