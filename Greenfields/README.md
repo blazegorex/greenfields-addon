@@ -103,6 +103,7 @@ Hitting 60 gets a ceremony. The screen goes dark, fireworks go up over the estua
 ### Residents
 - The guild roster: mains and alts, who's online, rank, titles, attendance, professions, and who runs the addon.
 - Click anyone to open their **resident file**: titles, badges, stats, roll call, trades, loot and the buffs they bring.
+- **Officers:** the export button in the corner (or `/gf muster`) copies the roster for the guild's raid sign-up site. Paste it into the site's Guild page and it knows which sign-ups are ours and which are pugs. Names, classes, levels, ranks and whose alt is whose go in; notes, zones and who's online don't.
 
 ### Pugs (ratings and the Pug finder)
 The **Pugs** tab on Residents is the guild's ratings for the pugs we group with.
@@ -167,6 +168,7 @@ In game, a yellow **UPDATE** pill and a toast appear when a guildie is running a
 | `/gf profile <name>` | open someone's resident file |
 | `/gf main <name>` | mark this character as an alt of `<name>` (blank = this is a main) |
 | `/gf sync` | force a data sync with guildies |
+| `/gf muster` | copy the guild roster for the raid sign-up site |
 | `/gf stats` | print your own stats |
 | `/gf wanted` | open Most Wanted (`/gf wanted test` shows the poster you'd get, `/gf wanted pack` the one for a gank, `/gf wanted collect` the stamp, `/gf wanted nearby` the list of who's about) |
 | `/gf wanted add [name]` | put someone up on the poles by hand: opens the form with the name filled in, or your target if it's an enemy player |

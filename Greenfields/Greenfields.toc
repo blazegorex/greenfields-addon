@@ -2,7 +2,7 @@
 ## Title: |cff3ddb78Greenfields|r
 ## Notes: The Greenfields guild addon for WoW Forever: rostering, soft reserves, attendance, a Hall of Fame (and Shame), guild profession browser, raid buff + camp planner, and the Neighbourhood Watch. Est. Mandurah, WA.
 ## Author: Greenfields
-## Version: 1.5.1
+## Version: 1.6.0
 ## SavedVariables: GreenfieldsDB
 ## SavedVariablesPerCharacter: GreenfieldsCharDB
 ## IconTexture: Interface\AddOns\Greenfields\Media\art\crest
@@ -60,6 +60,7 @@ Modules\Buffs.lua
 Modules\BuffsUI.lua
 Modules\Pugs.lua
 Modules\PugsUI.lua
+Modules\Muster.lua
 Modules\Residents.lua
 Modules\Profile.lua
 Modules\Home.lua

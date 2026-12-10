@@ -2657,6 +2657,107 @@ def scenario_forever(res):
     return sim
 
 
+def scenario_muster(res):
+    """The roster as text for the guild's raid sign-up site (Modules/Muster.lua). The site's reader
+    goes by this format line for line, so a change here is a change over there too."""
+    sc = res.scenario("muster")
+    t0 = time.time()
+    sim = Sim(3, "muster")
+    spencer, bazza, shazza = sim.clients
+
+    def check(name, ok, got=None):
+        sc["checks"].append({"name": name, "ok": bool(ok), "got": got})
+        if not ok:
+            sc["status"] = "fail"
+            sc["notes"].append(name)
+            res.harness_failures.append("muster: %s (got %r)" % (name, got))
+
+    def roster_text(c):
+        got = c.eval_json("(function() local t, a, b = Greenfields.Muster:RosterText() return { t = t or false, a = a, b = b } end)()")
+        return (str(got["t"]) if got["t"] else None), got.get("a"), got.get("b")
+
+    def modal_up(c):
+        return c.eval_json("GreenfieldsModal ~= nil and GreenfieldsModal:IsShown() and true or false")
+
+    def modal_text(c):
+        return str(c.eval_json("GreenfieldsModal.dialog.edit:GetText()"))
+
+    def slash(c):
+        c.MOCK.HardwareCall("/gf muster", c.G.SlashCmdList.GREENFIELDS, "muster")
+        sim.advance(0.2)
+
+    def button_shown(c):
+        c.lua_hw("Greenfields.UI:OpenMain('roster')")
+        sim.advance(0.5)
+        return c.eval_json("(function() local p = Greenfields.UI.pages and Greenfields.UI.pages.roster local b = p and p.frame and p.frame.musterBtn "
+                           "if not b then return 'missing' end return b:IsShown() and true or false end)()")
+
+    for c in sim.clients:
+        sim.login(c)
+    sim.advance(60)
+
+    text, read, total = roster_text(spencer)
+    lines = (text or "").split("\n")
+    chars = [l.split(";", 6) for l in lines if l.startswith("char;")]
+    by_key = {c[1]: c for c in chars}
+    check("it starts by saying what it is", lines[:1] == ["GREENFIELDS-ROSTER;1"], lines[:1])
+    check("the guild, who copied it and when", "guild;Greenfields" in lines and "by;Spencer" in lines
+          and any(re.match(r"^at;\d{9,}$", l) for l in lines), lines[1:4])
+    check("a line each", len(chars) == 25 and read == 25 and total == 25, (len(chars), read, total))
+    check("it ends with the count", lines[-1:] == ["end;25;25"], lines[-1:])
+    check("every line has its seven fields", all(len(c) == 7 for c in chars), [c for c in chars if len(c) != 7][:3])
+    check("the GM", by_key.get("Spencer") == ["char", "Spencer", "WARRIOR", "60", "0", "", "Spencer Greenfield"], by_key.get("Spencer"))
+    check("an alt names its main", by_key.get("Wazza", [None] * 7)[5] == "Davo" and by_key.get("Kezza", [None] * 7)[5] == "Shazza"
+          and by_key.get("Bluey", [None] * 7)[5] == "Gazza", [by_key.get(k) for k in ("Wazza", "Kezza", "Bluey")])
+    check("a main names nobody", by_key.get("Davo", [None] * 7)[5] == "", by_key.get("Davo"))
+    check("the ranks in use, once each", [l for l in lines if l.startswith("rank;")]
+          == ["rank;0;Guild Master", "rank;1;Officer", "rank;2;Veteran", "rank;3;Member", "rank;4;Initiate"],
+          [l for l in lines if l.startswith("rank;")])
+    check("in order, so two copies of one roster match", [c[1] for c in chars] == sorted(c[1] for c in chars))
+    check("no notes, zones or colour codes", not any(s in (text or "") for s in ("alt of", "snags", "reliable", "Ironforge", "|c", "|r")))
+    check("the same from a member's seat", roster_text(shazza)[0] is not None
+          and [l for l in roster_text(shazza)[0].split("\n") if l.startswith("char;")] == [l for l in lines if l.startswith("char;")])
+
+    # the copy box, by slash
+    slash(spencer)
+    check("/gf muster opens the copy box", modal_up(spencer))
+    # the clock's moved on since, so everything but the "at" line
+    timeless = lambda t: [l for l in (t or "").split("\n") if not l.startswith("at;")]
+    check("with the roster in it", modal_up(spencer) and timeless(modal_text(spencer)) == timeless(text))
+    spencer.lua_hw("Greenfields.UI:CloseModal()")
+    sim.advance(0.2)
+
+    # the button on Residents is an officer's
+    check("the GM gets the button", button_shown(spencer) is True, button_shown(spencer))
+    check("an officer gets the button", button_shown(bazza) is True, button_shown(bazza))
+    check("a member doesn't", button_shown(shazza) is False, button_shown(shazza))
+
+    # a name with the separator or a line break in it can't shift the fields
+    for c in sim.clients:
+        c.Game.AddMember("Semi", "Co;lon", 3, True)
+        c.fire("GUILD_ROSTER_UPDATE", False)
+    sim.advance(1)
+    text2, read2, total2 = roster_text(spencer)
+    semi = [l.split(";", 6) for l in (text2 or "").split("\n") if l.startswith("char;Semi;")]
+    check("a ';' in a surname stays in the last field", len(semi) == 1 and len(semi[0]) == 7 and semi[0][6] == "Semi Co;lon" and read2 == 26, semi)
+
+    # a short copy says so: the client says more than could be read
+    spencer.lua("local real = GetNumGuildMembers; GetNumGuildMembers = function() local a, b, c = real() return a + 40, b, c end")
+    text3, read3, total3 = roster_text(spencer)
+    check("a short copy carries both numbers", read3 == 26 and total3 == 66 and (text3 or "").endswith("end;26;66"), (read3, total3))
+    slash(spencer)
+    said = str(spencer.eval_json("(function() local d = GreenfieldsModal.dialog for _, r in ipairs({ d:GetRegions() }) do "
+                                 "if r.GetText and r:GetText() and r:GetText():find('Only', 1, true) then return r:GetText() end end return '' end)()"))
+    check("and the box says it's short", "Only 26 of 66" in said, said)
+    spencer.lua_hw("Greenfields.UI:CloseModal()")
+
+    for c in sim.clients:
+        rep = collect_client_report(c)
+        check("no Lua errors on " + c.name, not rep["errors"] and not rep["addonErrors"], rep["errors"] + rep["addonErrors"])
+    sc["time"] = round(time.time() - t0, 1)
+    return sim
+
+
 def scenario_wanted(res, render_dir):
     """Most Wanted (Modules/Nemesis*.lua): an enemy player kills guildies, the poster goes up on every
     client, the bounty climbs, a guildie collects it, a hand in it counts, revenge counts double, and
@@ -8041,7 +8142,7 @@ def scenario_release(res):
             parts = [commit[i + 1] for i, x in enumerate(commit) if x == "-m"]
             check("commit: starts with the release line", parts[:1] == ["Release v" + current], parts)
             check("commit: ends with the attribution, in its own paragraph",
-                  parts[-1:] == ["Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"] and len(parts) == 2, parts)
+                  parts[-1:] == ["Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"] and len(parts) == 2, parts)
         # --- origin moved while we were busy: the push gets refused ------------------------------
         pushes = []
 
@@ -9013,8 +9114,8 @@ def main(argv):
         ADDON_DIR = os.path.abspath(args.addon)
     wanted = [s.strip() for s in args.scenario.split(",") if s.strip()]
     if "all" in wanted:
-        wanted = ["selftest", "boot", "pages", "raid", "misc", "secrets", "gate", "whispers", "clash", "forever", "doctor", "rules", "release", "upgrades", "wanted", "sixty", "nearby", "pugs"]
-    valid = {"selftest", "boot", "pages", "raid", "secrets", "misc", "gate", "whispers", "clash", "forever", "doctor", "rules", "release", "upgrades", "wanted", "sixty", "nearby", "pugs"}
+        wanted = ["selftest", "boot", "pages", "raid", "misc", "secrets", "gate", "whispers", "clash", "forever", "muster", "doctor", "rules", "release", "upgrades", "wanted", "sixty", "nearby", "pugs"]
+    valid = {"selftest", "boot", "pages", "raid", "secrets", "misc", "gate", "whispers", "clash", "forever", "muster", "doctor", "rules", "release", "upgrades", "wanted", "sixty", "nearby", "pugs"}
     bad = [s for s in wanted if s not in valid]
     if bad:
         ap.error("unknown scenario(s): %s" % ", ".join(bad))
@@ -9065,6 +9166,9 @@ def main(argv):
         if "forever" in wanted:
             log("== forever (telling the client apart)")
             scenario_forever(res)
+        if "muster" in wanted:
+            log("== muster (the roster for the raid sign-up site)")
+            scenario_muster(res)
         if "doctor" in wanted:
             log("== doctor (Black Box, /gf report, /gf doctor, /gf mic)")
             scenario_doctor(res)

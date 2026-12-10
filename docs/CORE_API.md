@@ -469,6 +469,11 @@ Pugs: players from outside the guild we've grouped with, rated Kudos (+1) or Ple
 - `GF.PugsUI:ShowTest()`: the card with made-up pugs; nothing's saved.
 - `GF.PugsUI:OpenRing()` → the Pug finder panel, filtered the way the Pugs tab is. Already up, it comes to the front as it is (message, ticks, the last result).
 
+### GF.Muster (Modules/Muster.lua)
+The roster as text for the guild's raid sign-up site, which can't be reached from the game: an officer copies it here and pastes it there. The format is in the file's header and the site's reader has to change with it.
+- `GF.Muster:RosterText()` → text, read, total: every roster row the client let us read (namesakes each get a line), and how many the client says the guild has, so `total > read` means a short copy. nil, `"noguild"` or `"empty"` when there's nothing to write. No notes, zones or online flags.
+- `GF.Muster:ShowRoster()` → shown: the copy box (it says so when the copy's short), or a toast saying why not. `/gf muster` and the officers' export button on Residents call it.
+
 ### GF.UI (Modules/Residents.lua)
 - `GF.UI:OpenProfile(key)` opens the profile view for a player.
 - The Residents page (`roster`) takes an arg: `UI:ShowPage("roster", "pugs")` or `UI:OpenMain("roster", "pugs")` goes straight to the Pugs tab, `"residents"` to Residents. With none, a fresh open lands on Residents and a refresh stays on the tab that's up.

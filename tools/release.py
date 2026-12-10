@@ -64,7 +64,7 @@ UPLOADS = "https://uploads.github.com/"
 ZIP_TIME = (2026, 1, 1, 0, 0, 0)   # fixed timestamps: same source -> byte-identical zips
 STABLE_ZIP = "Greenfields.zip"     # the link /gf install hands out (Core/Update.lua)
 MSI_NAME = "GreenfieldsSetup.msi"  # the Windows installer (tools/build_msi.py); same name every release
-COMMIT_TRAILER = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+COMMIT_TRAILER = "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>"
 
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 HEADING_RE = re.compile(r"^##[ \t]+\[?([^\]\s]+)\]?(?:[ \t]+[-–—][ \t]+\[?([^\]\s]+)\]?)?")

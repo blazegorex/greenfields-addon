@@ -1045,6 +1045,8 @@ local function selectTab(page, key, refresh)
     page.views.residents:SetShown(not pugs)
     -- Pugs carries its own controls: the street's refresh, filter and search sit out
     page.refresh:SetShown(not pugs)
+    -- the raid site only takes a roster from an officer, so nobody else gets the button
+    page.musterBtn:SetShown(not pugs and GF.Roster:IsOfficer(API.MyKey()))
     page.filterDD:SetShown(not pugs)
     page.searchBox:SetShown(not pugs)
     fitHeader(page)
@@ -1108,6 +1110,12 @@ local function build(page)
     end
     page.refresh = refresh
     header:AddAction(refresh)
+
+    -- the roster as text for the raid sign-up site (Modules/Muster.lua)
+    page.musterBtn = UI:IconButton(header, "export", 26, "Copy the roster for the raid sign-up site", function()
+        if GF.Muster and GF.Muster.ShowRoster then GF.Muster:ShowRoster() end
+    end)
+    header:AddAction(page.musterBtn)
 
     page.filterDD = UI:Dropdown(header, {
         width = 142, items = filterItems, tooltip = "Who to show, and in what order",

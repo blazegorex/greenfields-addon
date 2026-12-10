@@ -5,6 +5,9 @@
 local _, GF = ...
 
 GF.Changelog = {
+    { v = "1.6.0", date = "2026-12-10", notes = {
+        "Residents: officers get an export button (or /gf muster) that copies the roster for the guild's raid sign-up site. Paste it into the site's Guild page and it can tell our sign-ups from the pugs'. Names, classes, levels, ranks and whose alt is whose go in. Notes, zones and who's online stay home.",
+    } },
     { v = "1.5.1", date = "2026-12-05", notes = {
         "Pugs: sharing a first name with someone else on the guild roster (usually one of your own alts) no longer stops you giving kudos or plebs. Your votes were never at risk of mixing with theirs.",
     } },

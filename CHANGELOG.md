@@ -4,6 +4,10 @@ Add notes under **Unreleased** as you go; `tools/release.py` moves them under th
 
 ## Unreleased
 
+## 1.6.0 - 2026-12-10
+
+- Residents: officers get an export button (or `/gf muster`) that copies the roster for the guild's raid sign-up site. Paste it into the site's Guild page and it can tell our sign-ups from the pugs'. Names, classes, levels, ranks and whose alt is whose go in. Notes, zones and who's online stay home.
+
 ## 1.5.1 - 2026-12-05
 
 - Pugs: sharing a first name with someone else on the guild roster (usually one of your own alts) no longer stops you giving kudos or plebs. Your votes were never at risk of mixing with theirs.
